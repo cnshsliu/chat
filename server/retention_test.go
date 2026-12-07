@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -224,4 +225,110 @@ func TestOfflineNoteSkipsPeerWithoutPresence(t *testing.T) {
 	if msgs := f.helper.hubMessages[f.from.UserId()]; len(msgs) != 1 {
 		t.Errorf("expected one {pres recv} to the user's own sessions, got %+v", msgs)
 	}
+}
+
+func TestRetentionDefaults(t *testing.T) {
+	inactive, period, rules, err := (*messageRetentionConfig)(nil).resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inactive != 30*24*time.Hour || period != time.Minute {
+		t.Errorf("defaults: inactive=%s period=%s", inactive, period)
+	}
+	want := []struct {
+		name             string
+		ttl              time.Duration
+		prefixes         []string
+		minSubs, maxSubs int
+	}{{
+		"large group", 30 * 24 * time.Hour, []string{"grp"}, 51, -1,
+	}, {
+		"small group", 60 * 24 * time.Hour, []string{"grp"}, 0, 50,
+	}, {
+		"1:1", 180 * 24 * time.Hour, []string{"p2p", "slf"}, 0, -1,
+	}}
+	if len(rules) != len(want) {
+		t.Fatalf("expected %d rules, got %d: %+v", len(want), len(rules), rules)
+	}
+	for i, w := range want {
+		r := rules[i]
+		if r.name != w.name || r.ttl != w.ttl || r.minSubs != w.minSubs || r.maxSubs != w.maxSubs ||
+			fmt.Sprint(r.prefixes) != fmt.Sprint(w.prefixes) {
+			t.Errorf("rule %d: got %+v, want %+v", i, r, w)
+		}
+	}
+}
+
+func TestRetentionConfigValues(t *testing.T) {
+	c := &messageRetentionConfig{
+		Enabled: true, InactiveAfter: 240, SweepPeriod: 5,
+		P2PTTL: 100, SmallGroupTTL: 50, LargeGroupTTL: 10, LargeGroupMembers: 200,
+	}
+	inactive, period, rules, err := c.resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inactive != 240*time.Hour || period != 5*time.Second {
+		t.Errorf("inactive=%s period=%s", inactive, period)
+	}
+	if len(rules) != 3 || rules[0].ttl != 10*time.Hour || rules[0].minSubs != 201 || rules[0].maxSubs != -1 ||
+		rules[1].ttl != 50*time.Hour || rules[1].maxSubs != 200 || rules[2].ttl != 100*time.Hour {
+		t.Errorf("rules: %+v", rules)
+	}
+}
+
+func TestRetentionRejectsInvalidConfig(t *testing.T) {
+	for _, c := range []*messageRetentionConfig{
+		{Enabled: true, SweepPeriod: -1},
+		{Enabled: true, InactiveAfter: -1},
+		{Enabled: true, P2PTTL: -1},
+		{Enabled: true, SmallGroupTTL: -1},
+		{Enabled: true, LargeGroupTTL: -1},
+		{Enabled: true, LargeGroupMembers: -1},
+	} {
+		if _, _, _, err := c.resolve(); err == nil {
+			t.Errorf("expected an error for %+v", c)
+		}
+	}
+}
+
+// One sweep issues one DELETE per rule with the right cutoff and size window.
+func TestSweepExpiredMessagesRunsOneDeletePerRule(t *testing.T) {
+	helper := TopicTestHelper{}
+	helper.setUp(t, 1, types.TopicCatGrp, "grpTest" /*attach=*/, false)
+	defer helper.tearDown()
+	inactive, _, rules, err := (&messageRetentionConfig{}).resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = inactive
+	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	for i, r := range rules {
+		helper.mm.EXPECT().DeleteOlderThan(now.Add(-r.ttl), r.prefixes, r.minSubs, r.maxSubs).
+			Return(i+1, nil)
+	}
+	sweepExpiredMessages(now, rules)
+	helper.finish()
+}
+
+// A failing rule does not stop the others.
+func TestSweepExpiredMessagesContinuesAfterError(t *testing.T) {
+	helper := TopicTestHelper{}
+	helper.setUp(t, 1, types.TopicCatGrp, "grpTest" /*attach=*/, false)
+	defer helper.tearDown()
+	_, _, rules, err := (&messageRetentionConfig{}).resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	for i, r := range rules {
+		call := helper.mm.EXPECT().DeleteOlderThan(now.Add(-r.ttl), r.prefixes, r.minSubs, r.maxSubs)
+		if i == 0 {
+			call.Return(0, types.ErrInternal)
+		} else {
+			call.Return(0, nil)
+		}
+	}
+	sweepExpiredMessages(now, rules)
+	helper.finish()
 }

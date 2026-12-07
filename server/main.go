@@ -334,8 +334,10 @@ type configType struct {
 	Auth      map[string]json.RawMessage  `json:"auth_config"`
 	Validator map[string]*validatorConfig `json:"acc_validation"`
 	AccountGC *accountGcConfig            `json:"acc_gc_config"`
-	Media     *mediaConfig                `json:"media"`
-	WebRTC    json.RawMessage             `json:"webrtc"`
+	// How long messages that nobody has acknowledged are kept.
+	MessageRetention *messageRetentionConfig `json:"message_retention"`
+	Media            *mediaConfig            `json:"media"`
+	WebRTC           json.RawMessage         `json:"webrtc"`
 }
 
 func main() {
@@ -658,6 +660,20 @@ func main() {
 				}()
 			}
 		}
+	}
+
+	// Message retention: expiry of messages nobody has acknowledged. The
+	// inactivity window also governs delete-on-receipt, which is always on.
+	inactiveAfter, retentionPeriod, retentionRules, err := config.MessageRetention.resolve()
+	if err != nil {
+		logs.Err.Fatalln("Invalid message_retention config:", err)
+	}
+	msgInactiveAfter = inactiveAfter
+	if config.MessageRetention != nil && config.MessageRetention.Enabled {
+		stopRetention := runRetentionSweeper(retentionPeriod, retentionRules)
+		defer func() {
+			stopRetention <- true
+		}()
 	}
 
 	// Stale unvalidated user account garbage collection.

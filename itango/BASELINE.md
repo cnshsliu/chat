@@ -44,6 +44,48 @@ Known consequences:
 - A channel reader's subscription never advances `recvseqid`, so a topic with
   channel readers keeps everything until TTL. Channels are to be disabled.
 
+### Expiry of unacknowledged messages (TTL)
+
+`server/retention.go`. A background sweep, every `sweep_period` seconds
+(default 60), physically deletes messages older than a per-kind limit:
+
+| Kind | Topic names | Default |
+|------|-------------|---------|
+| 1:1 chats and notes to self | `p2p…`, `slf…` | 180 days |
+| Groups with at most `large_group_members` members (default 50) | `grp…` | 60 days |
+| Larger groups | `grp…` | 30 days |
+
+- Config block `message_retention` in `tinode.conf` (durations in **hours**;
+  `0` means default). `inactive_after` also governs delete-on-receipt.
+  The expiry sweep itself is off unless `enabled` is true; the development
+  config enables it.
+- Group size comes from `topics.subcnt`, which Tinode refreshes when a topic
+  is unloaded, so a group is classified by its size as of its last unload.
+- Silent like the other sweep: no `dellog`, no `{pres del}`. The topic's
+  `seqid` counter is untouched.
+- Every cluster node runs the sweep with a jittered tick; the DELETEs are
+  idempotent.
+- Each pass is one DELETE per kind joining `messages` to `topics`. There is
+  no index on `messages.createdat`, so a pass scans the table; that is fine
+  while the table only holds unacknowledged messages.
+- `-debug_retention` logs every pass, including empty ones.
+- **Time zones**: the columns are `TIMESTAMP` without zone holding UTC
+  wall-clock time. The adapter converts its time arguments with `.UTC()`;
+  without that, a caller in a non-UTC zone was off by its offset, and the
+  sweep deleted nothing (found in the end-to-end run, not by the tests,
+  because the tests inserted times through the same encoding).
+- `itango/tinode.ttltest.conf` is a throwaway config (1:1 1 h, groups 2/3 h,
+  sweep every 5 s) used once to watch the sweep remove old load-test data; it
+  is not tracked by git.
+
+Tests: `TestRetention*` and `TestSweepExpiredMessages*` in
+`server/retention_test.go`; `TestMessageDeleteOlderThan` in
+`server/db/postgres/tests`.
+
+A compiled server binary (`server/server`, 67 MB) was committed by mistake in
+an earlier commit; the branch history was rewritten to drop it and `.gitignore`
+now lists the binaries.
+
 ### Tests
 
 - Unit: `recv_offline_test.go` (offline acknowledgement), `topic_test.go`

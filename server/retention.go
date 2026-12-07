@@ -1,6 +1,10 @@
 package main
 
 import (
+	"flag"
+	"fmt"
+	"math/rand"
+	"strings"
 	"time"
 
 	"github.com/tinode/chat/server/logs"
@@ -132,9 +136,8 @@ func handleOfflineReadRecvNote(msg *ClientComMessage) {
 }
 
 // msgInactiveAfter is how long a member must have been offline before they no
-// longer hold messages on the server. Configurable: "deleted_delivered" group
-// of settings, see configType.
-var msgInactiveAfter = 30 * 24 * time.Hour
+// longer hold messages on the server. Set from "message_retention.inactive_after".
+var msgInactiveAfter = defaultInactiveAfter
 
 // deliveredSweepInterval throttles the sweep in a loaded topic: it runs at most
 // this often per topic, so a busy chat does not run a DELETE per message.
@@ -220,4 +223,140 @@ func pushForReadRcptOffline(topicName string, uid types.Uid, seq int, now time.T
 		},
 	}
 	return receipt
+}
+
+// Defaults of the "message_retention" config block.
+const (
+	defaultInactiveAfter    = 30 * 24 * time.Hour
+	defaultRetentionPeriod  = time.Minute
+	defaultP2PTTL           = 180 * 24 * time.Hour
+	defaultSmallGroupTTL    = 60 * 24 * time.Hour
+	defaultLargeGroupTTL    = 30 * 24 * time.Hour
+	defaultLargeGroupMember = 50
+)
+
+// messageRetentionConfig is the "message_retention" config block: how long the
+// server keeps a message nobody has acknowledged yet. Durations are in hours
+// (seconds for the sweep period); zero means "use the default".
+//
+// Once every active member has acknowledged a message it is deleted right away
+// (see sweepDeliveredMessages); these limits only bound how long the server
+// waits for members who never acknowledge.
+type messageRetentionConfig struct {
+	Enabled bool `json:"enabled"`
+	// A member who has not been seen for this long no longer holds messages back.
+	InactiveAfter int `json:"inactive_after"`
+	// How often the expiry sweep runs (seconds).
+	SweepPeriod int `json:"sweep_period"`
+	// 1:1 chats and notes to self.
+	P2PTTL int `json:"p2p_ttl"`
+	// Groups with at most LargeGroupMembers members.
+	SmallGroupTTL int `json:"small_group_ttl"`
+	// Groups with more than LargeGroupMembers members.
+	LargeGroupTTL     int `json:"large_group_ttl"`
+	LargeGroupMembers int `json:"large_group_members"`
+}
+
+// retentionRule is one DELETE of the expiry sweep: messages older than TTL in
+// topics whose name starts with one of the prefixes, and (for groups) whose
+// subscriber count is within (minSubs, maxSubs]. maxSubs < 0 means no upper bound.
+type retentionRule struct {
+	name     string
+	ttl      time.Duration
+	prefixes []string
+	minSubs  int
+	maxSubs  int
+}
+
+// resolve validates the config and fills in the defaults. A nil config yields
+// the defaults with Enabled == false.
+func (c *messageRetentionConfig) resolve() (inactiveAfter, period time.Duration, rules []retentionRule, err error) {
+	var cf messageRetentionConfig
+	if c != nil {
+		cf = *c
+	}
+	for name, v := range map[string]int{
+		"inactive_after": cf.InactiveAfter, "sweep_period": cf.SweepPeriod, "p2p_ttl": cf.P2PTTL,
+		"small_group_ttl": cf.SmallGroupTTL, "large_group_ttl": cf.LargeGroupTTL,
+		"large_group_members": cf.LargeGroupMembers,
+	} {
+		if v < 0 {
+			return 0, 0, nil, fmt.Errorf("message_retention.%s must not be negative", name)
+		}
+	}
+	inactiveAfter = time.Duration(cf.InactiveAfter) * time.Hour
+	if inactiveAfter == 0 {
+		inactiveAfter = defaultInactiveAfter
+	}
+	period = time.Duration(cf.SweepPeriod) * time.Second
+	if period == 0 {
+		period = defaultRetentionPeriod
+	}
+	large := cf.LargeGroupMembers
+	if large == 0 {
+		large = defaultLargeGroupMember
+	}
+	hours := func(h int, def time.Duration) time.Duration {
+		if h == 0 {
+			return def
+		}
+		return time.Duration(h) * time.Hour
+	}
+	rules = []retentionRule{
+		{name: "large group", ttl: hours(cf.LargeGroupTTL, defaultLargeGroupTTL),
+			prefixes: []string{"grp"}, minSubs: large + 1, maxSubs: -1},
+		{name: "small group", ttl: hours(cf.SmallGroupTTL, defaultSmallGroupTTL),
+			prefixes: []string{"grp"}, minSubs: 0, maxSubs: large},
+		{name: "1:1", ttl: hours(cf.P2PTTL, defaultP2PTTL),
+			prefixes: []string{"p2p", "slf"}, minSubs: 0, maxSubs: -1},
+	}
+	return inactiveAfter, period, rules, nil
+}
+
+// debugRetention makes the expiry sweep log every pass, including empty ones.
+var debugRetention = flag.Bool("debug_retention", false, "log every pass of the message retention sweep")
+
+// sweepExpiredMessages runs one pass of the expiry sweep: one DELETE per rule.
+// Silent like the delivered-messages sweep: no dellog, no {pres del}.
+func sweepExpiredMessages(now time.Time, rules []retentionRule) {
+	for _, r := range rules {
+		n, err := store.Messages.DeleteOlderThan(now.Add(-r.ttl), r.prefixes, r.minSubs, r.maxSubs)
+		if err != nil {
+			logs.Warn.Printf("retention: %s: failed to delete messages older than %s: %v", r.name, r.ttl, err)
+			continue
+		}
+		if n > 0 || *debugRetention {
+			logs.Info.Printf("retention: %s: deleted %d expired message(s)", r.name, n)
+		}
+	}
+}
+
+// runRetentionSweeper deletes expired messages every 'period' until stopped.
+// Returns a channel used to stop it; the sender must wait for... nothing: the
+// sweep is idempotent, so on a cluster every node runs it (ticks are jittered),
+// as the account garbage collector does.
+func runRetentionSweeper(period time.Duration, rules []retentionRule) chan<- bool {
+	stop := make(chan bool, 1)
+	go func() {
+		// Desynchronize runs on cluster nodes: 0.75 * period + rand(0, 0.5) * period.
+		jitter := period - (period >> 2) + time.Duration(rand.Intn(max(int(period>>1), 1)))
+		ticker := time.NewTicker(jitter)
+		defer ticker.Stop()
+		ttl := make([]string, len(rules))
+		for i, r := range rules {
+			ttl[i] = r.name + "=" + r.ttl.String()
+		}
+		logs.Info.Printf("Message retention sweeper started with period %s, TTL %s",
+			jitter.Round(time.Second), strings.Join(ttl, ", "))
+		for {
+			select {
+			case now := <-ticker.C:
+				sweepExpiredMessages(now, rules)
+			case <-stop:
+				logs.Info.Println("Message retention sweeper stopped")
+				return
+			}
+		}
+	}()
+	return stop
 }

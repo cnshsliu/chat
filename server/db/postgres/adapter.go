@@ -2916,6 +2916,9 @@ func (a *adapter) MessageDeleteDelivered(topic string, inactiveSince time.Time) 
 		defer cancel()
 	}
 
+	// TIMESTAMP columns carry UTC wall-clock time; see utcTimestamp.
+	inactiveSince = utcTimestamp(inactiveSince)
+
 	tag, err := a.db.Exec(ctx, `
 		WITH watermark AS (
 			SELECT COALESCE(MIN(s.recvseqid), 0) AS seq
@@ -2933,6 +2936,55 @@ func (a *adapter) MessageDeleteDelivered(topic string, inactiveSince time.Time) 
 		return 0, err
 	}
 	return int(tag.RowsAffected()), nil
+}
+
+// MessageDeleteOlderThan removes expired messages. See the Adapter interface.
+//
+// Large groups are matched by topics.subcnt, which Tinode refreshes when a
+// topic is unloaded, so a group that changed size while loaded is classified by
+// its previous size until then.
+func (a *adapter) MessageDeleteOlderThan(before time.Time, prefixes []string, minSubscribers, maxSubscribers int) (int, error) {
+	ctx, cancel := a.getContextForTx()
+	if cancel != nil {
+		defer cancel()
+	}
+	if len(prefixes) == 0 {
+		return 0, nil
+	}
+	before = utcTimestamp(before)
+
+	where := "m.topic = t.name AND m.createdat < $1 AND ("
+	args := []any{before}
+	for i, p := range prefixes {
+		if i > 0 {
+			where += " OR "
+		}
+		args = append(args, p+"%")
+		where += fmt.Sprintf("t.name LIKE $%d", len(args))
+	}
+	where += ")"
+	if minSubscribers > 0 {
+		args = append(args, minSubscribers)
+		where += fmt.Sprintf(" AND t.subcnt >= $%d", len(args))
+	}
+	if maxSubscribers >= 0 {
+		args = append(args, maxSubscribers)
+		where += fmt.Sprintf(" AND t.subcnt <= $%d", len(args))
+	}
+
+	tag, err := a.db.Exec(ctx, "DELETE FROM messages m USING topics t WHERE "+where, args...)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+// utcTimestamp prepares a time for comparison with TIMESTAMP (without time
+// zone) columns. Tinode stores the UTC wall-clock time in them; a time in
+// another location would be compared by its local wall clock and be off by the
+// zone offset.
+func utcTimestamp(t time.Time) time.Time {
+	return t.UTC()
 }
 
 func deviceHasher(deviceID string) string {

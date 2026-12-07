@@ -169,6 +169,11 @@ type Adapter interface {
 	// number of deleted rows. Members whose user has not been seen since
 	// inactiveSince do not hold messages back.
 	MessageDeleteDelivered(topic string, inactiveSince time.Time) (int, error)
+	// MessageDeleteOlderThan physically removes messages created before 'before'
+	// in topics whose name starts with one of the prefixes and, when
+	// maxSubscribers >= 0 or minSubscribers > 0, whose subscriber count is within
+	// (minSubscribers, maxSubscribers]. Returns the number of deleted rows.
+	MessageDeleteOlderThan(before time.Time, prefixes []string, minSubscribers, maxSubscribers int) (int, error)
 	// MessageGetDeleted returns a list of deleted message Ids.
 	MessageGetDeleted(topic string, forUser t.Uid, opts *t.QueryOpt) ([]t.DelMessage, error)
 

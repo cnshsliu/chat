@@ -1416,7 +1416,7 @@ func init() {
 func TestMessageDeleteDelivered(t *testing.T) {
 	const topic = "grpDelivTest"
 	const uActive, uStale, uGone, uDeleted, uAccDeleted = 9100001, 9100002, 9100003, 9100004, 9100005
-	now := time.Now()
+	now := time.Now().UTC() // the server stores UTC wall-clock time
 	stale := now.Add(-40 * 24 * time.Hour)
 
 	cleanup := func() {
@@ -1477,7 +1477,9 @@ func TestMessageDeleteDelivered(t *testing.T) {
 		}
 	}
 
-	inactiveSince := now.Add(-30 * 24 * time.Hour)
+	// Deliberately not UTC: the adapter must compare by the instant, not by the
+	// wall clock of the caller's time zone.
+	inactiveSince := now.Add(-30 * 24 * time.Hour).In(time.FixedZone("caller", 13*60*60))
 
 	// recvseqid is inclusive: received through that seqid. The watermark is the
 	// lowest recv of the members who still wait: 6.
@@ -1528,5 +1530,109 @@ func TestMessageDeleteDelivered(t *testing.T) {
 	var dellog int
 	if err := db.QueryRow(ctx, "SELECT COUNT(*) FROM dellog WHERE topic=$1", topic).Scan(&dellog); err != nil || dellog != 0 {
 		t.Errorf("dellog rows: expected 0, got %d (%v)", dellog, err)
+	}
+}
+
+// TestMessageDeleteOlderThan checks the time-based expiry: per topic kind
+// (name prefix) and per group size (topics.subcnt). Self-contained.
+func TestMessageDeleteOlderThan(t *testing.T) {
+	now := time.Now().UTC() // the server stores UTC wall-clock time
+	ancient := now.Add(-200 * 24 * time.Hour)
+	old := now.Add(-40 * 24 * time.Hour)
+	owner := decodeUid(testData.Users[0].Id)
+
+	type spec struct {
+		name  string
+		subs  int
+		owner int64
+	}
+	specs := []spec{
+		{"p2pTtlTest", 2, 0},
+		{"slfTtlTest", 1, owner},
+		{"grpTtlSmall", 10, owner},
+		{"grpTtlLarge", 500, owner},
+		{"grpTtlJustOver", 51, owner},
+	}
+	all := map[string]int{}
+	topics := make([]string, 0, len(specs))
+	for _, s := range specs {
+		topics = append(topics, s.name)
+		all[s.name] = 3
+		db.Exec(ctx, "DELETE FROM messages WHERE topic=$1", s.name)
+		db.Exec(ctx, "DELETE FROM topics WHERE name=$1", s.name)
+		if _, err := db.Exec(ctx,
+			`INSERT INTO topics (createdat, updatedat, touchedat, name, owner, subcnt, seqid) VALUES ($1, $1, $1, $2, $3, $4, 3)`,
+			now, s.name, s.owner, s.subs); err != nil {
+			t.Fatal(err)
+		}
+		for i, ts := range []time.Time{ancient, old, now} {
+			if _, err := db.Exec(ctx,
+				`INSERT INTO messages (createdat, updatedat, seqid, topic, "from", content) VALUES ($1, $1, $2, $3, $4, '"text"')`,
+				ts, i+1, s.name, owner); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	defer func() {
+		for _, name := range topics {
+			db.Exec(ctx, "DELETE FROM messages WHERE topic=$1", name)
+			db.Exec(ctx, "DELETE FROM topics WHERE name=$1", name)
+		}
+	}()
+
+	remaining := func(topic string) (n int) {
+		if err := db.QueryRow(ctx, "SELECT count(*) FROM messages WHERE topic=$1", topic).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	day := 24 * time.Hour
+	// run applies one rule and checks how many messages the given topics have left.
+	run := func(stage string, before time.Time, prefixes []string, min, max, deleted int, want map[string]int) {
+		t.Helper()
+		if n, err := adp.MessageDeleteOlderThan(before, prefixes, min, max); err != nil || n != deleted {
+			t.Errorf("%s: expected %d deleted, got %d (%v)", stage, deleted, n, err)
+		}
+		for name, w := range want {
+			if got := remaining(name); got != w {
+				t.Errorf("%s: %s has %d messages, want %d", stage, name, got, w)
+			}
+		}
+	}
+
+	// Default cutoffs, three messages per topic: 200 days, 40 days, today.
+	// The 40 day old message only expires for large groups; a group of exactly
+	// 51 members is large.
+	run("large groups, 30d", now.Add(-30*day), []string{"grp"}, 51, -1, 4,
+		map[string]int{"grpTtlLarge": 1, "grpTtlJustOver": 1, "grpTtlSmall": 3, "p2pTtlTest": 3, "slfTtlTest": 3})
+	run("small groups, 60d", now.Add(-60*day), []string{"grp"}, 0, 50, 1,
+		map[string]int{"grpTtlLarge": 1, "grpTtlJustOver": 1, "grpTtlSmall": 2, "p2pTtlTest": 3, "slfTtlTest": 3})
+	run("1:1 and self, 180d", now.Add(-180*day), []string{"p2p", "slf"}, 0, -1, 2,
+		map[string]int{"grpTtlLarge": 1, "grpTtlJustOver": 1, "grpTtlSmall": 2, "p2pTtlTest": 2, "slfTtlTest": 2})
+
+	// Cutoff 35 days: the 40 day old message of every kind expires.
+	run("large groups, 35d", now.Add(-35*day), []string{"grp"}, 51, -1, 0,
+		map[string]int{"grpTtlLarge": 1, "grpTtlJustOver": 1})
+	run("small groups, 35d", now.Add(-35*day), []string{"grp"}, 0, 50, 1, map[string]int{"grpTtlSmall": 1})
+	run("1:1 and self, 35d", now.Add(-35*day), []string{"p2p", "slf"}, 0, -1, 2,
+		map[string]int{"p2pTtlTest": 1, "slfTtlTest": 1})
+
+	// Only today's messages are left. An empty or unrelated prefix list does
+	// nothing, and a cutoff in the past does not reach them.
+	run("empty prefixes", now.Add(time.Hour), []string{}, 0, -1, 0, nil)
+	run("recent kept", now.Add(-time.Hour), []string{"p2p", "slf", "grp"}, 0, -1, 0,
+		map[string]int{"grpTtlLarge": 1, "grpTtlJustOver": 1, "grpTtlSmall": 1, "p2pTtlTest": 1, "slfTtlTest": 1})
+	run("unrelated prefix", now.Add(72*time.Hour), []string{"nch"}, 0, -1, 0, nil)
+
+	// A cutoff in the future takes everything. Other topics of the shared test
+	// database may expire too, so only the minimum and our own topics are checked.
+	n, err := adp.MessageDeleteOlderThan(now.Add(72*time.Hour), []string{"p2p", "slf", "grp"}, 0, -1)
+	if err != nil || n < 5 {
+		t.Errorf("everything: expected at least 5 deleted, got %d (%v)", n, err)
+	}
+	for name := range all {
+		if got := remaining(name); got != 0 {
+			t.Errorf("everything: %s has %d messages, want 0", name, got)
+		}
 	}
 }

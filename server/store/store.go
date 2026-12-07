@@ -671,6 +671,10 @@ type MessagesPersistenceInterface interface {
 	// DeleteDelivered physically removes the messages of the topic that every
 	// active member has acknowledged receiving and returns the number deleted.
 	DeleteDelivered(topic string, inactiveSince time.Time) (int, error)
+	// DeleteOlderThan physically removes messages older than 'before' in topics
+	// with one of the given name prefixes and a subscriber count within
+	// (minSubscribers, maxSubscribers]; maxSubscribers < 0 means no upper bound.
+	DeleteOlderThan(before time.Time, prefixes []string, minSubscribers, maxSubscribers int) (int, error)
 	GetAll(topic string, forUser types.Uid, opt *types.QueryOpt) ([]types.Message, error)
 	GetDeleted(topic string, forUser types.Uid, opt *types.QueryOpt) ([]types.Range, int, error)
 }
@@ -776,6 +780,10 @@ func (messagesMapper) DeleteList(topic string, delID int, forUser types.Uid, msg
 // DeleteDelivered physically removes messages every active member has acknowledged.
 func (messagesMapper) DeleteDelivered(topic string, inactiveSince time.Time) (int, error) {
 	return adp.MessageDeleteDelivered(topic, inactiveSince)
+}
+
+func (messagesMapper) DeleteOlderThan(before time.Time, prefixes []string, minSubscribers, maxSubscribers int) (int, error) {
+	return adp.MessageDeleteOlderThan(before, prefixes, minSubscribers, maxSubscribers)
 }
 
 // GetAll returns multiple messages.

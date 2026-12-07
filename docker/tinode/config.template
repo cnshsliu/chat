@@ -80,6 +80,16 @@
 		}
 	},
 
+	"message_retention": {
+		"enabled": [$MESSAGE_RETENTION_ENABLED],
+		"inactive_after": 0,
+		"sweep_period": 0,
+		"p2p_ttl": 0,
+		"small_group_ttl": 0,
+		"large_group_ttl": 0,
+		"large_group_members": 0
+	},
+
 	"acc_validation": {
 		"email": {
 			"add_to_tags": true,
