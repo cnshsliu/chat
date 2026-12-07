@@ -9,6 +9,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
@@ -2785,6 +2786,10 @@ func (t *Topic) replyGetSub(sess *Session, asUid types.Uid, authLevel auth.Level
 				mts.ReadSeqId = sub.ReadSeqId
 				mts.RecvSeqId = sub.RecvSeqId
 			}
+			if !deleted && t.cat == types.TopicCatGrp && sendPubPriv {
+				// What the member published about themselves in this topic.
+				mts.Aux = sub.Aux
+			}
 
 			if t.cat != types.TopicCatFnd {
 				// p2p and grp
@@ -2840,6 +2845,113 @@ func (t *Topic) replyGetSub(sess *Session, asUid types.Uid, authLevel auth.Level
 	return nil
 }
 
+// maxMemberAuxSize bounds the data a member may publish about themselves in a
+// topic: it is returned to every member on every {get what="sub"}.
+const maxMemberAuxSize = 2048
+
+// setOwnAux stores what the member publishes about themselves in this topic
+// (visible to the other members) and tells them to refetch the member list.
+// aux == nil clears the value.
+func (t *Topic) setOwnAux(sess *Session, pkt *ClientComMessage, asUid types.Uid, aux any) error {
+	now := types.TimeNow()
+
+	pud := t.perUser[asUid]
+	mode := pud.modeGiven & pud.modeWant
+	if pud.deleted || !mode.IsJoiner() {
+		sess.queueOut(ErrPermissionDeniedReply(pkt, now))
+		return nil
+	}
+	if err := checkMemberAux(aux); err != nil {
+		sess.queueOut(ErrMalformedReply(pkt, now))
+		return err
+	}
+	if err := store.Subs.Update(t.name, asUid, map[string]any{"Aux": aux}); err != nil {
+		logs.Warn.Printf("topic[%s]: failed to save member aux: %v", t.name, err)
+		sess.queueOut(decodeStoreError(err, pkt.Id, pkt.Timestamp, nil))
+		return err
+	}
+	sess.queueOut(NoErrParamsReply(pkt, now, map[string]any{"aux": aux}))
+
+	// Attached sessions get an {info}-like {pres upd} on the topic, sessions
+	// not attached get it on 'me'; both make the clients refetch the members.
+	t.presSubsOnline("upd", asUid.UserId(), nilPresParams, nilPresFilters, sess.sid)
+	filter := &presFilters{filterIn: types.ModeJoin, excludeUser: asUid.UserId()}
+	t.presSubsOffline("upd", nilPresParams, filter, filter, sess.sid, false)
+	return nil
+}
+
+// memberAuxOf returns the aux value of a {set.sub} and whether it was provided.
+// An explicit null clears the value; an absent field leaves it alone.
+func memberAuxOf(setSub *MsgSetSub) (any, bool) {
+	if setSub == nil || len(setSub.Aux) == 0 {
+		return nil, false
+	}
+	var aux any
+	if err := json.Unmarshal(setSub.Aux, &aux); err != nil {
+		// Malformed JSON cannot get here: the whole message was decoded already.
+		return nil, false
+	}
+	return aux, true
+}
+
+// checkMemberAux rejects values that cannot be stored or are too large.
+func checkMemberAux(aux any) error {
+	if aux == nil {
+		return nil
+	}
+	if b, err := json.Marshal(aux); err != nil {
+		return errors.New("member aux cannot be encoded")
+	} else if len(b) > maxMemberAuxSize {
+		return errors.New("member aux is too large")
+	}
+	return nil
+}
+
+// setOwnAuxOffline is Topic.setOwnAux for a topic that is not loaded: the
+// member publishes something about themselves in the topic from a session that
+// is not attached to it.
+func setOwnAuxOffline(sess *Session, msg *ClientComMessage, asUid types.Uid, topicName string, aux any) {
+	now := types.TimeNow()
+
+	if msg.Set.Sub.User != "" && msg.Set.Sub.User != msg.AsUser {
+		// Only one's own value may be changed.
+		sess.queueOut(ErrPermissionDeniedReply(msg, now))
+		return
+	}
+	if t := globals.hub.topicGet(topicName); t != nil {
+		// Loaded after all (it was just not attached to this session).
+		if err := t.setOwnAux(sess, msg, asUid, aux); err != nil {
+			logs.Warn.Printf("topic[%s]: failed to save member aux: %v", topicName, err)
+		}
+		return
+	}
+	sub, err := store.Subs.Get(topicName, asUid, false)
+	if err != nil {
+		logs.Warn.Println("setOwnAuxOffline get sub:", err)
+		sess.queueOut(decodeStoreError(err, msg.Id, msg.Timestamp, nil))
+		return
+	}
+	if sub == nil || sub.DeletedAt != nil || !(sub.ModeGiven & sub.ModeWant).IsJoiner() {
+		sess.queueOut(ErrPermissionDeniedReply(msg, now))
+		return
+	}
+	if err := checkMemberAux(aux); err != nil {
+		sess.queueOut(ErrMalformedReply(msg, now))
+		return
+	}
+	if err := store.Subs.Update(topicName, asUid, map[string]any{"Aux": aux}); err != nil {
+		logs.Warn.Printf("setOwnAuxOffline: failed to save member aux in %s: %v", topicName, err)
+		sess.queueOut(decodeStoreError(err, msg.Id, msg.Timestamp, nil))
+		return
+	}
+	sess.queueOut(NoErrParamsReply(msg, now, map[string]any{"aux": aux}))
+
+	// Tell the members through their 'me'.
+	if subs, err := store.Topics.GetSubs(topicName, nil); err == nil {
+		presSubsOfflineOffline(topicName, types.GetTopicCat(topicName), subs, "upd", nilPresParams, sess.sid)
+	}
+}
+
 // replySetSub is a response to new subscription request or an update to a subscription {set.sub}:
 // update topic metadata cache, save/update subs, reply to the caller as {ctrl} message,
 // generate a presence notification, if appropriate.
@@ -2859,6 +2971,11 @@ func (t *Topic) replySetSub(sess *Session, pkt *ClientComMessage, asChan bool) e
 	// if set.User is not set, request is for the current user
 	if target.IsZero() {
 		target = asUid
+	}
+
+	if aux, provided := memberAuxOf(set.Sub); provided && target == asUid {
+		// The member publishes something about themselves in this topic.
+		return t.setOwnAux(sess, pkt, asUid, aux)
 	}
 
 	var err error

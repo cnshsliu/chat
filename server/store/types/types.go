@@ -913,6 +913,9 @@ type Subscription struct {
 	ModeGiven AccessMode
 	// User's private data associated with the subscription to topic
 	Private any
+	// Data the member publishes about themselves in this topic only, visible
+	// to the other members (e.g. "an AI agent is replying for me here").
+	Aux any `json:"aux,omitempty"`
 
 	// Deserialized ephemeral values
 

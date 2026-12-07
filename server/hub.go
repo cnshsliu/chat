@@ -798,7 +798,9 @@ func replyOfflineTopicGetSub(sess *Session, msg *ClientComMessage) {
 func replyOfflineTopicSetSub(sess *Session, msg *ClientComMessage) {
 	now := types.TimeNow()
 
-	if (msg.Set.Desc == nil || msg.Set.Desc.Private == nil) && (msg.Set.Sub == nil || msg.Set.Sub.Mode == "") {
+	_, hasAux := memberAuxOf(msg.Set.Sub)
+	if !hasAux && (msg.Set.Desc == nil || msg.Set.Desc.Private == nil) &&
+		(msg.Set.Sub == nil || msg.Set.Sub.Mode == "") {
 		sess.queueOut(InfoNotModifiedReply(msg, now))
 		return
 	}
@@ -813,6 +815,12 @@ func replyOfflineTopicSetSub(sess *Session, msg *ClientComMessage) {
 	topicName := msg.RcptTo
 	if types.IsChannel(msg.Original) {
 		topicName = msg.Original
+	}
+
+	if hasAux {
+		aux, _ := memberAuxOf(msg.Set.Sub)
+		setOwnAuxOffline(sess, msg, asUid, topicName, aux)
+		return
 	}
 
 	sub, err := store.Subs.Get(topicName, asUid, false)

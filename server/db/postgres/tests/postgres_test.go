@@ -1636,3 +1636,82 @@ func TestMessageDeleteOlderThan(t *testing.T) {
 		}
 	}
 }
+
+// TestSubscriptionAux checks the per-member data visible to the other members
+// of a topic. Self-contained.
+func TestSubscriptionAux(t *testing.T) {
+	const topic = "grpAuxTest"
+	now := time.Now().UTC()
+	// Two users of our own: the shared test data does not create all of them.
+	ids := []int64{9200001, 9200002}
+	users := []string{store.EncodeUid(ids[0]).String(), store.EncodeUid(ids[1]).String()}
+	cleanup := func() {
+		db.Exec(ctx, "DELETE FROM subscriptions WHERE topic=$1", topic)
+		db.Exec(ctx, "DELETE FROM topics WHERE name=$1", topic)
+		db.Exec(ctx, "DELETE FROM users WHERE id = ANY($1)", ids)
+	}
+	cleanup()
+	defer cleanup()
+	for _, id := range ids {
+		if _, err := db.Exec(ctx,
+			`INSERT INTO users (id, createdat, updatedat, state) VALUES ($1, $2, $2, 0)`, id, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tpc := &types.Topic{ObjHeader: types.ObjHeader{Id: topic, CreatedAt: now, UpdatedAt: now},
+		State: types.StateOK}
+	if err := adp.TopicCreate(tpc); err != nil {
+		t.Fatal(err)
+	}
+	subs := []*types.Subscription{
+		{ObjHeader: types.ObjHeader{CreatedAt: now, UpdatedAt: now}, User: users[0], Topic: topic,
+			ModeWant: types.ModeCFull, ModeGiven: types.ModeCFull, Aux: map[string]any{"agent": true}},
+		{ObjHeader: types.ObjHeader{CreatedAt: now, UpdatedAt: now}, User: users[1], Topic: topic,
+			ModeWant: types.ModeCPublic, ModeGiven: types.ModeCPublic},
+	}
+	if err := adp.TopicShare(topic, subs); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stored at creation, read back by the single-subscription getter.
+	sub, err := adp.SubscriptionGet(topic, types.ParseUid(users[0]), false)
+	if err != nil || sub == nil {
+		t.Fatalf("SubscriptionGet: %v %v", sub, err)
+	}
+	aux, _ := sub.Aux.(map[string]any)
+	if aux["agent"] != true {
+		t.Errorf("aux not stored at creation: %+v", sub.Aux)
+	}
+
+	// Read back with the member list.
+	list, err := adp.SubsForTopic(topic, false, nil)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("SubsForTopic: %d %v", len(list), err)
+	}
+	for i := range list {
+		if list[i].User == users[1] && list[i].Aux != nil {
+			t.Errorf("member without aux has one: %+v", list[i].Aux)
+		}
+	}
+
+	// Updated, replaced, then cleared.
+	if err := adp.SubsUpdate(topic, types.ParseUid(users[1]), map[string]any{"Aux": []any{"a", 1.0}}); err != nil {
+		t.Fatal(err)
+	}
+	if sub, err = adp.SubscriptionGet(topic, types.ParseUid(users[1]), false); err != nil ||
+		fmt.Sprint(sub.Aux) != "[a 1]" {
+		t.Errorf("aux not updated: %+v (%v)", sub.Aux, err)
+	}
+	if err := adp.SubsUpdate(topic, types.ParseUid(users[1]), map[string]any{"Aux": nil}); err != nil {
+		t.Fatal(err)
+	}
+	if sub, err = adp.SubscriptionGet(topic, types.ParseUid(users[1]), false); err != nil || sub.Aux != nil {
+		t.Errorf("aux not cleared: %+v (%v)", sub.Aux, err)
+	}
+
+	// Rows of the other member are untouched.
+	if sub, err = adp.SubscriptionGet(topic, types.ParseUid(users[0]), false); err != nil || sub.Aux == nil {
+		t.Errorf("the other member's aux was lost: %+v (%v)", sub.Aux, err)
+	}
+}

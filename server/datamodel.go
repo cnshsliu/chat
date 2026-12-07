@@ -57,6 +57,12 @@ type MsgSetSub struct {
 
 	// Access mode change, either Given or Want depending on context.
 	Mode string `json:"mode,omitempty"`
+
+	// Data the member publishes about themselves in this topic only, visible to
+	// the other members. Only the member themselves may set it; the value
+	// replaces the previous one. Raw so that an explicit null (clear the
+	// value) can be told from an absent field.
+	Aux json.RawMessage `json:"aux,omitempty"`
 }
 
 // MsgSetDesc is a C2S in set.what == "desc", acc, sub message.
@@ -516,6 +522,8 @@ type MsgTopicSub struct {
 	Trusted any `json:"trusted,omitempty"`
 	// User's own private data per topic
 	Private any `json:"private,omitempty"`
+	// What the member published about themselves in this topic (group topics).
+	Aux any `json:"aux,omitempty"`
 
 	// Response to non-'me' topic
 

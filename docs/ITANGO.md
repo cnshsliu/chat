@@ -1,0 +1,53 @@
+# iTango changes to the Tinode server and protocol
+
+This fork differs from upstream in the ways listed here. Everything not
+mentioned behaves as documented in [API.md](API.md).
+
+## Server behaviour
+
+| Area | Change | Config |
+|------|--------|--------|
+| Database | PostgreSQL only | `store_config.use_adapter: postgres` |
+| Message storage | Messages every active member has acknowledged (`{note recv}`) are deleted from the server right away, silently (no `dellog`, no `{pres del}`). Recipients keep their local copies. | `message_retention.inactive_after` |
+| Message storage | Messages nobody acknowledged expire: 1:1 and notes to self after 180 days, groups of at most 50 members after 60 days, larger groups after 30 days. | `message_retention` (`enabled` off by default) |
+| Message storage | A member offline for more than `inactive_after` (30 days) no longer holds messages back. | |
+| Acknowledgements | `{note recv}` and `{note read}` for a topic that is not loaded are persisted instead of dropped; a session does not need to be attached to send `{note read}`. | |
+| Encryption | Message content is sealed with AES-256-GCM before it is stored. | `encryption` (off by default) or `TINODE_MASTER_KEY` |
+| Push | Push notifications carry no message text unless `push_include_content` is true. | |
+| Channels | Creating or reading channels is refused unless `enable_channels` is true. | |
+| Login | New authentication scheme `oidc`: log in with an ID token of an external OpenID Connect provider. | `auth_config.oidc` |
+
+## Protocol additions
+
+### Member data visible in the topic: `sub.aux`
+
+A member can publish a small JSON value about themselves in one topic; the
+other members see it in the member list. Intended use: mark that an AI agent
+is replying for this member here (avatar badge).
+
+```
+{set topic=<grp> sub:{aux:{agent:true}}}     // set (replaces the previous value), max 2048 bytes
+{set topic=<grp> sub:{aux:null}}             // clear
+{get topic=<grp> what:"sub"}                 // -> {meta sub:[{..., aux:{...}}]}
+```
+
+Only the member themselves may set it (`sub.user` must be absent or the
+requester); the session need not be attached. After a change the other
+members receive `{pres what="upd"}` and are expected to refetch the member
+list.
+
+### Agent-sent messages
+
+No protocol change: a message published by the member's agent carries a
+header, e.g. `{pub topic=X head:{"x-itango-agent":true} content:...}`. Headers
+are stored and delivered unchanged.
+
+## Database schema
+
+Schema version 117 (upstream 0.25 ships 116): `subscriptions.aux JSON`.
+Run `tinode-db -upgrade` (or start the server with `UPGRADE_DB=true` in
+Docker) before starting a server on an existing database.
+
+## Development
+
+See [itango/BASELINE.md](../itango/BASELINE.md).

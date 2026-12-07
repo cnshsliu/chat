@@ -615,6 +615,13 @@ func (s *Session) dispatch(msg *ClientComMessage) {
 
 // Request to subscribe to a topic.
 func (s *Session) subscribe(msg *ClientComMessage) {
+	if !globals.enableChannels &&
+		(strings.HasPrefix(msg.Original, "nch") || types.IsChannel(msg.Original)) {
+		// Channels are switched off in the configuration.
+		s.queueOut(ErrPermissionDeniedReply(msg, msg.Timestamp))
+		logs.Warn.Println("s.subscribe: channels are disabled;", msg.Original, s.sid)
+		return
+	}
 	if strings.HasPrefix(msg.Original, "new") || strings.HasPrefix(msg.Original, "nch") {
 		// Request to create a new group/channel topic.
 		// If we are in a cluster, make sure the new topic belongs to the current node.

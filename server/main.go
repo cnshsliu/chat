@@ -135,6 +135,8 @@ type credValidator struct {
 var globals struct {
 	// Copy of config.PushIncludeContent.
 	pushIncludeContent bool
+	// Copy of config.EnableChannels.
+	enableChannels bool
 
 	// Topics cache and processing.
 	hub *Hub
@@ -344,6 +346,11 @@ type configType struct {
 	// say only that there is a new message, because push delivery goes through
 	// third parties.
 	PushIncludeContent bool `json:"push_include_content"`
+	// Let users create channels (one-way broadcast topics) and subscribe to
+	// them as readers. Off by default: iTango does not use channels, and a
+	// channel reader's subscription never acknowledges anything, which would
+	// keep a topic's messages on the server until they expire.
+	EnableChannels bool `json:"enable_channels"`
 	// How long messages that nobody has acknowledged are kept.
 	MessageRetention *messageRetentionConfig `json:"message_retention"`
 	Media            *mediaConfig            `json:"media"`
@@ -461,6 +468,7 @@ func main() {
 		logs.Err.Fatalln("Invalid encryption config:", err)
 	}
 	globals.pushIncludeContent = config.PushIncludeContent
+	globals.enableChannels = config.EnableChannels
 	err = store.Store.Open(workerId, config.Store)
 	logs.Info.Println("DB adapter", store.Store.GetAdapterName(), store.Store.GetAdapterVersion())
 	if err != nil {

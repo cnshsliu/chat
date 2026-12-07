@@ -66,6 +66,8 @@
 
 <!-- /TOC -->
 
+> **iTango fork:** the additions and behaviour changes of this fork are listed in [ITANGO.md](ITANGO.md).
+
 # Server API
 
 ## How it Works?

@@ -132,6 +132,44 @@ rows written afterwards are envelopes with no plaintext inside; the 100
 plaintext rows of an old chat are still returned with their text; after
 rotating the active key old rows still open and new rows carry the new key id.
 
+### Product items (branch `itango/product-d`)
+
+**External login: `oidc` authentication scheme** (`server/auth/oidc`).
+
+- The client presents an ID token of an external OpenID Connect provider as
+  the secret: `{acc user="new" scheme="oidc" secret=<token> login=true …}` the
+  first time, `{login scheme="oidc" secret=<token>}` afterwards. The secret is
+  base64 like every secret in the JSON protocol.
+- The signature is verified offline against the provider's JWKS (RS256 and
+  ES256; cached for `jwks_cache` seconds, fetched again on an unknown key id),
+  then issuer, audience, `exp`, `nbf`, `iat` (with `clock_skew`).
+- The account is bound to the provider's (issuer, subject) pair, stored as
+  the unique login of an ordinary auth record (a digest, because the login
+  column holds 32 characters). A valid token of a subject that never signed up
+  is refused; signing up and logging in are two steps.
+- Config `auth_config.oidc`: `issuer`, `audience` (required), `jwks_url`,
+  `algorithms`, `clock_skew`, `jwks_cache`. Session tokens for later logins
+  still come from the `token` scheme.
+- Not taken from the token: name, email, picture. The client sends the
+  profile it wants in `desc.public` when it creates the account.
+- `tinode-db -config=itango/tinode-db.dev.conf -upgrade` is needed once: the
+  schema is at version 117 now.
+
+**Member data visible in the topic: `sub.aux`** (`subscriptions.aux JSON`).
+
+- `{set topic=X sub:{aux:<json|null>}}` by a member for themselves; every
+  member gets it in `{get what="sub"}` as `aux` of the member entry; the
+  others are told with `{pres what="upd"}`. Limit 2048 bytes. Works from a
+  session that is not attached to the topic.
+- This is what the "AI agent is replying for me here" badge is built on.
+
+**Channels** are refused unless `enable_channels` is true (default false).
+
+Checks: `wsload -check-aux` (9 checks, including channels), `wsload -check-oidc
+<key.pem>` (10 checks against a miniature provider run by wsload; the
+development config points `auth_config.oidc` at it; the key
+`itango/test-idp-key.pem` is not tracked).
+
 ### Tests
 
 - Unit: `recv_offline_test.go` (offline acknowledgement), `topic_test.go`

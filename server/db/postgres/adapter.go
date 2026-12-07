@@ -47,7 +47,7 @@ type adapter struct {
 }
 
 const (
-	adpVersion  = 116
+	adpVersion  = 117
 	adapterName = "postgres"
 
 	defaultMaxResults = 1024
@@ -478,6 +478,7 @@ func (a *adapter) CreateDb(reset bool) error {
 			modewant  VARCHAR(8),
 			modegiven VARCHAR(8),
 			private   JSON,
+			aux       JSON,
 			PRIMARY KEY(id),
 			FOREIGN KEY(userid) REFERENCES users(id)
 		);
@@ -695,6 +696,18 @@ func (a *adapter) UpgradeDb() error {
 		}
 
 		if err := bumpVersion(a, 116); err != nil {
+			return err
+		}
+	}
+
+	if a.version == 116 {
+		// Perform database upgrade from version 116 to version 117.
+
+		// Per-member data visible to the other members of the topic.
+		if _, err := a.db.Exec(ctx, "ALTER TABLE subscriptions ADD aux JSON"); err != nil {
+			return err
+		}
+		if err := bumpVersion(a, 117); err != nil {
 			return err
 		}
 	}
@@ -1463,9 +1476,10 @@ func createSubscription(ctx context.Context, tx pgx.Tx, sub *t.Subscription, und
 		log.Println("Error: Failed to create savepoint: ", err2.Error())
 	}
 	_, err := tx.Exec(ctx,
-		"INSERT INTO subscriptions(createdat,updatedat,deletedat,userid,topic,modeWant,modeGiven,private) "+
-			"VALUES($1,$2,NULL,$3,$4,$5,$6,$7)",
-		sub.CreatedAt, sub.UpdatedAt, decoded_uid, sub.Topic, sub.ModeWant.String(), sub.ModeGiven.String(), jpriv)
+		"INSERT INTO subscriptions(createdat,updatedat,deletedat,userid,topic,modeWant,modeGiven,private,aux) "+
+			"VALUES($1,$2,NULL,$3,$4,$5,$6,$7,$8)",
+		sub.CreatedAt, sub.UpdatedAt, decoded_uid, sub.Topic, sub.ModeWant.String(), sub.ModeGiven.String(), jpriv,
+		common.ToJSON(sub.Aux))
 
 	if err != nil && isDupe(err) {
 		_, err2 = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT createSub")
@@ -1583,7 +1597,7 @@ func (a *adapter) TopicsForUser(uid t.Uid, keepDeleted bool, opts *t.QueryOpt) (
 	// Fetch ALL user's subscriptions, even those which has not been modified recently.
 	// We are going to use these subscriptions to fetch topics and users which may have been modified recently.
 	q := `SELECT createdat,updatedat,deletedat,topic,delid,recvseqid,
-		readseqid,modewant,modegiven,private FROM subscriptions WHERE userid=?`
+		readseqid,modewant,modegiven,private,aux FROM subscriptions WHERE userid=?`
 	args := []any{store.DecodeUid(uid)}
 	if !keepDeleted {
 		// Filter out deleted rows.
@@ -1639,7 +1653,7 @@ func (a *adapter) TopicsForUser(uid t.Uid, keepDeleted bool, opts *t.QueryOpt) (
 		var sub t.Subscription
 		var modeWant, modeGiven []byte
 		if err = rows.Scan(&sub.CreatedAt, &sub.UpdatedAt, &sub.DeletedAt, &sub.Topic, &sub.DelId,
-			&sub.RecvSeqId, &sub.ReadSeqId, &modeWant, &modeGiven, &sub.Private); err != nil {
+			&sub.RecvSeqId, &sub.ReadSeqId, &modeWant, &modeGiven, &sub.Private, &sub.Aux); err != nil {
 			break
 		}
 		sub.ModeWant.Scan(modeWant)
@@ -1670,6 +1684,7 @@ func (a *adapter) TopicsForUser(uid t.Uid, keepDeleted bool, opts *t.QueryOpt) (
 
 		topq = append(topq, tname)
 		sub.Private = common.FromJSON(sub.Private)
+		sub.Aux = decodeJSON(sub.Aux)
 		join[tname] = sub
 	}
 	if err == nil {
@@ -1821,7 +1836,7 @@ func (a *adapter) UsersForTopic(topic string, keepDeleted bool, opts *t.QueryOpt
 
 	// Fetch all subscribed users. The number of users is not large
 	q := `SELECT s.createdat,s.updatedat,s.deletedat,s.userid,s.topic,s.delid,s.recvseqid,
-		s.readseqid,s.modewant,s.modegiven,u.public,u.trusted,u.lastseen,u.useragent,s.private
+		s.readseqid,s.modewant,s.modegiven,u.public,u.trusted,u.lastseen,u.useragent,s.private,s.aux
 		FROM subscriptions AS s JOIN users AS u ON s.userid=u.id
 		WHERE s.topic=?`
 	args := []any{topic}
@@ -1883,11 +1898,12 @@ func (a *adapter) UsersForTopic(topic string, keepDeleted bool, opts *t.QueryOpt
 			&sub.CreatedAt, &sub.UpdatedAt, &sub.DeletedAt,
 			&userId, &sub.Topic, &sub.DelId, &sub.RecvSeqId,
 			&sub.ReadSeqId, &modeWant, &modeGiven,
-			&public, &trusted, &lastSeen, &userAgent, &sub.Private); err != nil {
+			&public, &trusted, &lastSeen, &userAgent, &sub.Private, &sub.Aux); err != nil {
 			break
 		}
 
 		sub.User = store.EncodeUid(userId).String()
+		sub.Aux = decodeJSON(sub.Aux)
 		sub.SetPublic(public)
 		sub.SetTrusted(trusted)
 		sub.SetLastSeenAndUA(lastSeen, userAgent)
@@ -2153,7 +2169,7 @@ func (a *adapter) SubscriptionGet(topic string, user t.Uid, keepDeleted bool) (*
 		defer cancel()
 	}
 	query := `SELECT createdat,updatedat,deletedat,userid AS user,topic,delid,recvseqid,
-		readseqid,modewant,modegiven,private FROM subscriptions WHERE topic=$1 AND userid=$2`
+		readseqid,modewant,modegiven,private,aux FROM subscriptions WHERE topic=$1 AND userid=$2`
 	if !keepDeleted {
 		query += " AND deletedat IS NULL"
 	}
@@ -2161,7 +2177,7 @@ func (a *adapter) SubscriptionGet(topic string, user t.Uid, keepDeleted bool) (*
 	var userId int64
 	var modeWant, modeGiven []byte
 	err := a.db.QueryRow(ctx, query, topic, store.DecodeUid(user)).Scan(&sub.CreatedAt, &sub.UpdatedAt, &sub.DeletedAt, &userId,
-		&sub.Topic, &sub.DelId, &sub.RecvSeqId, &sub.ReadSeqId, &modeWant, &modeGiven, &sub.Private)
+		&sub.Topic, &sub.DelId, &sub.RecvSeqId, &sub.ReadSeqId, &modeWant, &modeGiven, &sub.Private, &sub.Aux)
 
 	if err != nil {
 		if err == pgx.ErrNoRows {
@@ -2173,6 +2189,7 @@ func (a *adapter) SubscriptionGet(topic string, user t.Uid, keepDeleted bool) (*
 
 	sub.User = store.EncodeUid(userId).String()
 	sub.ModeWant.Scan(modeWant)
+	sub.Aux = decodeJSON(sub.Aux)
 	sub.ModeGiven.Scan(modeGiven)
 
 	return &sub, nil
@@ -2222,7 +2239,7 @@ func (a *adapter) SubsForUser(forUser t.Uid) ([]t.Subscription, error) {
 // the latter does not.
 func (a *adapter) SubsForTopic(topic string, keepDeleted bool, opts *t.QueryOpt) ([]t.Subscription, error) {
 	q := `SELECT createdat,updatedat,deletedat,userid AS user,topic,delid,recvseqid,
-		readseqid,modewant,modegiven,private FROM subscriptions WHERE topic=?`
+		readseqid,modewant,modegiven,private,aux FROM subscriptions WHERE topic=?`
 
 	args := []any{topic}
 	if !keepDeleted {
@@ -2263,13 +2280,14 @@ func (a *adapter) SubsForTopic(topic string, keepDeleted bool, opts *t.QueryOpt)
 	var modeWant, modeGiven []byte
 	for rows.Next() {
 		if err = rows.Scan(&sub.CreatedAt, &sub.UpdatedAt, &sub.DeletedAt, &userId, &sub.Topic, &sub.DelId,
-			&sub.RecvSeqId, &sub.ReadSeqId, &modeWant, &modeGiven, &sub.Private); err != nil {
+			&sub.RecvSeqId, &sub.ReadSeqId, &modeWant, &modeGiven, &sub.Private, &sub.Aux); err != nil {
 			break
 		}
 
 		sub.User = store.EncodeUid(userId).String()
 		sub.ModeWant.Scan(modeWant)
 		sub.ModeGiven.Scan(modeGiven)
+		sub.Aux = decodeJSON(sub.Aux)
 		subs = append(subs, sub)
 	}
 	if err == nil {
@@ -2985,6 +3003,29 @@ func (a *adapter) MessageDeleteOlderThan(before time.Time, prefixes []string, mi
 // zone offset.
 func utcTimestamp(t time.Time) time.Time {
 	return t.UTC()
+}
+
+// decodeJSON returns the value of a JSON column as decoded JSON. Depending on
+// the path, pgx hands it over as bytes, as a string, or already decoded.
+func decodeJSON(src any) any {
+	switch v := src.(type) {
+	case nil:
+		return nil
+	case []byte:
+		var out any
+		if err := json.Unmarshal(v, &out); err != nil {
+			return nil
+		}
+		return out
+	case string:
+		var out any
+		if err := json.Unmarshal([]byte(v), &out); err != nil {
+			return nil
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func deviceHasher(deviceID string) string {

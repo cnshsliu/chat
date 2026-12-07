@@ -56,6 +56,7 @@ var (
 	flagAck      = flag.Bool("ack", false, "send {note recv} after each received message, like a real client")
 	flagHistory  = flag.String("history", "", "attach to the 1:1 chat with the next user and report how many messages the server still has; argument: user index")
 	flagOIDCKey  = flag.String("check-oidc", "", "run a miniature OpenID Connect provider with this RSA key (PEM file) and check external login, then exit")
+	flagAuxCheck = flag.Bool("check-aux", false, "run the member-visible data check and exit")
 	flagDelivery = flag.Bool("check-delivery", false, "run the delete-on-receipt end-to-end check and exit")
 	flagSetup    = flag.Bool("setup", false, "create -count users and one group, write ids to -out, then exit")
 	flagIn       = flag.String("in", "users.tsv", "ids file written by -setup")
@@ -751,6 +752,14 @@ func main() {
 		runOidcCheck()
 		return
 	}
+	if *flagAuxCheck {
+		users, _, err := loadIDs(*flagIn)
+		if err != nil {
+			log.Fatalf("cannot read ids file: %v (run with -setup first)", err)
+		}
+		runAuxCheck(users)
+		return
+	}
 	if *flagDelivery {
 		users, group, err := loadIDs(*flagIn)
 		if err != nil {
@@ -1107,4 +1116,125 @@ func loginAcc(scheme, secret string) (*client, error) {
 	}
 	cl.uid, _ = r.params["user"].(string)
 	return cl, nil
+}
+
+// runAuxCheck verifies the data a member publishes about themselves in a topic:
+// only the member sets it, every member sees it, null clears it, oversized
+// values are refused.
+func runAuxCheck(users []string) {
+	expect := func(stage string, ok bool, detail string) {
+		status := "ok  "
+		if !ok {
+			status = "FAIL"
+		}
+		fmt.Printf("%s %-52s %s\n", status, stage, detail)
+		if !ok {
+			os.Exit(1)
+		}
+	}
+	c := &counters{}
+	G := mustLogin(c, 0)
+	r, err := G.call("sub", map[string]any{"topic": "new",
+		"desc": map[string]any{"public": map[string]any{"fn": "wsload aux check"}}})
+	if err != nil {
+		log.Fatal(err)
+	}
+	group := r.topic
+	if _, err := G.call("set", map[string]any{"topic": group, "sub": map[string]any{"user": users[1]}}); err != nil {
+		log.Fatal(err)
+	}
+	H := mustLogin(c, 1)
+	if _, err := H.call("sub", map[string]any{"topic": group}); err != nil {
+		log.Fatal(err)
+	}
+
+	// memberAux reads the member list through 'who' and returns 'uid's aux.
+	memberAux := func(who *client, uid string) (any, *ctrl) {
+		// Send without waiting for the {ctrl}: the {meta} with the member list
+		// arrives before it.
+		who.nextID++
+		who.ws.WriteJSON(map[string]any{"get": map[string]any{"id": strconv.Itoa(who.nextID),
+			"topic": group, "what": "sub"}})
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case m := <-who.in:
+				if raw, ok := m["meta"].(map[string]any); ok {
+					b, _ := json.Marshal(raw)
+					var meta struct {
+						Sub []struct {
+							User string `json:"user"`
+							Aux  any    `json:"aux"`
+						} `json:"sub"`
+					}
+					if json.Unmarshal(b, &meta) == nil {
+						for _, s := range meta.Sub {
+							if s.User == uid {
+								return s.Aux, nil
+							}
+						}
+					}
+				}
+			case <-deadline:
+				return "<not listed>", nil
+			}
+		}
+	}
+
+	aux, _ := memberAux(H, users[0])
+	expect("no aux initially", aux == nil, fmt.Sprintf("%v", aux))
+
+	cr, err := G.call("set", map[string]any{"topic": group, "sub": map[string]any{"aux": map[string]any{"agent": true}}})
+	expect("member sets own aux", err == nil && cr != nil, fmt.Sprintf("%v", err))
+	// H is attached: it must be told to refetch the member list.
+	gotUpd := false
+	deadline := time.After(1500 * time.Millisecond)
+readUpd:
+	for {
+		select {
+		case m := <-H.in:
+			if p, ok := m["pres"].(map[string]any); ok && p["what"] == "upd" {
+				gotUpd = true
+				break readUpd
+			}
+		case <-deadline:
+			break readUpd
+		}
+	}
+	expect("attached member is told to refetch", gotUpd, "")
+	aux, _ = memberAux(H, users[0])
+	b, _ := json.Marshal(aux)
+	expect("other member sees it", string(b) == `{"agent":true}`, string(b))
+
+	_, err = G.call("set", map[string]any{"topic": group, "sub": map[string]any{"aux": nil}})
+	expect("null clears the value", err == nil, fmt.Sprintf("%v", err))
+	aux, _ = memberAux(H, users[0])
+	expect("value is gone", aux == nil, fmt.Sprintf("%v", aux))
+
+	_, err = H.call("set", map[string]any{"topic": group, "sub": map[string]any{"user": users[0], "aux": map[string]any{"x": 1}}})
+	expect("cannot set another member's aux", err != nil, "")
+	_, err = H.call("set", map[string]any{"topic": group, "sub": map[string]any{"aux": strings.Repeat("x", 3000)}})
+	expect("oversized value is refused", err != nil, "")
+	_, err = G.call("sub", map[string]any{"topic": "nch", "desc": map[string]any{"public": map[string]any{"fn": "x"}}})
+	expect("channels are disabled", err != nil, "")
+
+	// From a session that is not attached to the topic.
+	if _, err := H.call("leave", map[string]any{"topic": group}); err != nil {
+		log.Fatal(err)
+	}
+	_, err = H.call("set", map[string]any{"topic": group, "sub": map[string]any{"aux": map[string]any{"away": true}}})
+	expect("member sets own aux while not attached", err == nil, fmt.Sprintf("%v", err))
+	aux, _ = memberAux(G, users[1])
+	b, _ = json.Marshal(aux)
+	expect("seen by the other member", string(b) == `{"away":true}`, string(b))
+	fmt.Println("all member aux checks passed")
+}
+
+func mustLogin(c *counters, i int) *client {
+	u := fmt.Sprintf("%s%d", *flagPrefix, i)
+	cl, err := login(i, u, u+"123", c)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return cl
 }
