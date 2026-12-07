@@ -1,3 +1,7 @@
+## wsload (iTango fork)
+
+`wsload/` is a small WebSocket load generator and smoke test for the server; see [itango/BASELINE.md](../../itango/BASELINE.md). The Tsung and Gatling scenarios below are upstream.
+
 # Tinode Load Testing
 
 Content of this directory is for running rudimentary load tests of Tinode server. You need this only if you want to run your own load tests.

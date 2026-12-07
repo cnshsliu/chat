@@ -1,0 +1,24 @@
+# Development database for the iTango fork: PostgreSQL on localhost:55432.
+#
+#   docker compose -f docker/docker-compose/itango.dev.yml up -d
+#
+# The chat server itself runs on the host, from server/ (it loads email templates
+# relative to the working directory):
+#   go build -tags postgres -o /tmp/tinode ./server
+#   go build -tags postgres -o /tmp/tinode-db ./tinode-db
+#   /tmp/tinode-db -config=itango/tinode.dev.conf          # first run only
+#   cd server && /tmp/tinode -config=../itango/tinode.dev.conf -static_data=../itango/static
+services:
+  db:
+    image: postgres:17-bookworm
+    container_name: itango-pg
+    restart: unless-stopped
+    ports:
+      - "55432:5432"
+    environment:
+      - POSTGRES_PASSWORD=postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
