@@ -143,6 +143,10 @@ ENV SERVER_STATUS_PATH=''
 # Garbage collection of unfinished account registrations.
 ENV ACC_GC_ENABLED=false
 
+# Master key (base64, 32 bytes) for encryption of message content at rest.
+# Empty disables encryption.
+ENV TINODE_MASTER_KEY=
+
 # Expiry of messages nobody has acknowledged (days: 180 for 1:1, 60/30 for groups).
 ENV MESSAGE_RETENTION_ENABLED=false
 

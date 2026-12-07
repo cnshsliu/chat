@@ -132,6 +132,9 @@ type credValidator struct {
 }
 
 var globals struct {
+	// Copy of config.PushIncludeContent.
+	pushIncludeContent bool
+
 	// Topics cache and processing.
 	hub *Hub
 	// Indicator that shutdown is in progress
@@ -334,6 +337,12 @@ type configType struct {
 	Auth      map[string]json.RawMessage  `json:"auth_config"`
 	Validator map[string]*validatorConfig `json:"acc_validation"`
 	AccountGC *accountGcConfig            `json:"acc_gc_config"`
+	// Encryption at rest of message content: a ring of keys and the active one.
+	Encryption json.RawMessage `json:"encryption"`
+	// Include message text in push notifications. Off by default: pushes then
+	// say only that there is a new message, because push delivery goes through
+	// third parties.
+	PushIncludeContent bool `json:"push_include_content"`
 	// How long messages that nobody has acknowledged are kept.
 	MessageRetention *messageRetentionConfig `json:"message_retention"`
 	Media            *mediaConfig            `json:"media"`
@@ -446,6 +455,11 @@ func main() {
 		logs.Info.Printf("Profiling info saved to '%s.(cpu|mem)'", *pprofFile)
 	}
 
+	// Message content is sealed before it reaches the database.
+	if err := store.SetEncryptionConfig(config.Encryption); err != nil {
+		logs.Err.Fatalln("Invalid encryption config:", err)
+	}
+	globals.pushIncludeContent = config.PushIncludeContent
 	err = store.Store.Open(workerId, config.Store)
 	logs.Info.Println("DB adapter", store.Store.GetAdapterName(), store.Store.GetAdapterVersion())
 	if err != nil {

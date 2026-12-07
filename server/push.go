@@ -40,8 +40,12 @@ func (t *Topic) pushForData(fromUid types.Uid, data *MsgServerData, msgMarkedAsR
 			Timestamp:   data.Timestamp,
 			SeqId:       data.SeqId,
 			ContentType: contentType,
-			Content:     data.Content,
 		},
+	}
+	// The text is only included on explicit configuration: push delivery goes
+	// through third parties (FCM, APNs) that would otherwise see every message.
+	if globals.pushIncludeContent {
+		receipt.Payload.Content = data.Content
 	}
 	if webrtc, found := data.Head["webrtc"].(string); found {
 		receipt.Payload.Webrtc = webrtc

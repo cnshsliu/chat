@@ -86,6 +86,52 @@ A compiled server binary (`server/server`, 67 MB) was committed by mistake in
 an earlier commit; the branch history was rewritten to drop it and `.gitignore`
 now lists the binaries.
 
+### Encryption at rest of message content (branch `itango/encryption-at-rest`)
+
+`server/store/encrypt.go`. Message content is sealed with AES-256-GCM in the
+store layer, right before `MessageSave` and right after `MessageGetAll`, so
+no adapter and no SQL knows about it.
+
+- **Envelope**: a fresh random data key per message seals the JSON of the
+  content; the data key is itself sealed with the active master key. The
+  stored `content` column becomes
+  `{"itango.enc":1,"ver":1,"kid":"…","dek":"…","n":"…","ct":"…"}`. Same
+  content encrypted twice gives different rows. About 250 bytes of overhead
+  per message.
+- **Key ring**: config block `"encryption": {"active_key": "k2", "keys":
+  {"k1": "<base64 32 bytes>", "k2": "…"}}`. Every message carries the id of
+  the key it was sealed with. **Rotation** = add the new key, make it active,
+  keep the old one until the rows sealed with it are gone (at most the longest
+  retention, 180 days). Removing a key makes its rows unreadable. A key in the
+  environment variable `TINODE_MASTER_KEY` is used when the block is absent
+  (key id `env`); keys in the config win over it.
+- **Off by default**: with no block and no variable, nothing is encrypted
+  (upstream behaviour) and a warning is logged. Rows written before
+  encryption was enabled stay plaintext and are read as they are.
+- **Wrong key**: `restoreContent` fails, the request for history is aborted
+  with a warning in the log. The client is not told: upstream's
+  `replyGetData` only logs database errors and sends no `{ctrl}`, so the
+  client waits until its own timeout. Not changed here.
+- **What is not encrypted**: the message `head` (server reads `mime`,
+  `webrtc`, `replace` from it), sender, timestamps, seq ids, subscriptions,
+  credentials, profile fields. The development config has a public key
+  (`dev1`); generate a real one with `openssl rand -base64 32`.
+- **`tinode-db`** understands the same `encryption` block. With a block it
+  seals the sample data it loads; without one the sample data stays
+  plaintext, which the server reads anyway.
+- **Push**: `push_include_content` (default `false`) removes the message text
+  from push notifications. They still carry topic, sender, time and seq, so
+  the client shows "new message" and fetches the text itself.
+
+Tests: `server/store/encrypt_test.go` (round trip of text, Drafty and arrays;
+non-determinism; legacy rows; key rotation; retired key; wrong key; tampered
+ciphertext; bad configs; environment key), `server/push_content_test.go`.
+
+End to end against the development database: the five delivery checks pass;
+rows written afterwards are envelopes with no plaintext inside; the 100
+plaintext rows of an old chat are still returned with their text; after
+rotating the active key old rows still open and new rows carry the new key id.
+
 ### Tests
 
 - Unit: `recv_offline_test.go` (offline acknowledgement), `topic_test.go`

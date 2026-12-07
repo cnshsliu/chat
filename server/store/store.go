@@ -695,7 +695,20 @@ func (messagesMapper) Save(msg *types.Message, attachmentURLs []string, readBySe
 		return err, false
 	}
 
-	err = adp.MessageSave(msg)
+	// The caller keeps using msg (content included) after the save, so it is
+	// sealed in a copy.
+	toStore := msg
+	if msgCipher != nil {
+		sealed, serr := protectContent(msg.Content)
+		if serr != nil {
+			return serr, false
+		}
+		cpy := *msg
+		cpy.Content = sealed
+		toStore = &cpy
+	}
+
+	err = adp.MessageSave(toStore)
 	if err != nil {
 		return err, false
 	}
@@ -788,7 +801,18 @@ func (messagesMapper) DeleteOlderThan(before time.Time, prefixes []string, minSu
 
 // GetAll returns multiple messages.
 func (messagesMapper) GetAll(topic string, forUser types.Uid, opt *types.QueryOpt) ([]types.Message, error) {
-	return adp.MessageGetAll(topic, forUser, opt)
+	msgs, err := adp.MessageGetAll(topic, forUser, opt)
+	if err != nil || msgCipher == nil {
+		return msgs, err
+	}
+	for i := range msgs {
+		if msgs[i].Content, err = restoreContent(msgs[i].Content); err != nil {
+			// Fail the whole request rather than hand out content that is not
+			// what was stored.
+			return nil, err
+		}
+	}
+	return msgs, nil
 }
 
 // GetDeleted returns the ranges of deleted messages and the largest DelId reported in the list.

@@ -45,6 +45,7 @@ var (
 	flagWS       = flag.String("url", "ws://localhost:6060", "base WebSocket URL; the client endpoint is <url>/v0/channels")
 	flagHTTP     = flag.String("http", "http://localhost:6060", "base HTTP URL, used only to read expvar; empty to skip")
 	flagAck      = flag.Bool("ack", false, "send {note recv} after each received message, like a real client")
+	flagHistory  = flag.String("history", "", "attach to the 1:1 chat with the next user and report how many messages the server still has; argument: user index")
 	flagDelivery = flag.Bool("check-delivery", false, "run the delete-on-receipt end-to-end check and exit")
 	flagSetup    = flag.Bool("setup", false, "create -count users and one group, write ids to -out, then exit")
 	flagIn       = flag.String("in", "users.tsv", "ids file written by -setup")
@@ -692,6 +693,48 @@ func main() {
 			log.Fatal("-setup requires -count")
 		}
 		runSetup()
+		return
+	}
+	if *flagHistory != "" {
+		users, _, err := loadIDs(*flagIn)
+		if err != nil {
+			log.Fatalf("cannot read ids file: %v (run with -setup first)", err)
+		}
+		i, err := strconv.Atoi(*flagHistory)
+		if err != nil || i < 0 || i+1 >= len(users) || users[i] == "" || users[i+1] == "" {
+			log.Fatalf("-history: bad user index %q", *flagHistory)
+		}
+		u := fmt.Sprintf("%s%d", *flagPrefix, i)
+		cl, err := login(i, u, u+"123", &counters{})
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer cl.close()
+		topic := users[i+1]
+		if _, err := cl.call("sub", map[string]any{"topic": topic, "get": map[string]any{"what": "data"}}); err != nil {
+			log.Fatal(err)
+		}
+		n, plain := 0, 0
+		deadline := time.After(1500 * time.Millisecond)
+	loop:
+		for {
+			select {
+			case m, ok := <-cl.in:
+				if !ok {
+					break loop
+				}
+				if d, isData := m["data"].(map[string]any); isData {
+					n++
+					if _, isString := d["content"].(string); isString {
+						plain++
+					}
+					deadline = time.After(1500 * time.Millisecond)
+				}
+			case <-deadline:
+				break loop
+			}
+		}
+		fmt.Printf("user %d, chat with user %d: server returned %d messages, %d with text content\n", i, i+1, n, plain)
 		return
 	}
 	if *flagDelivery {

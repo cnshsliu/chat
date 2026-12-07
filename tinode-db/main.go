@@ -22,6 +22,9 @@ import (
 type configType struct {
 	P2PDeleteEnabled bool            `json:"p2p_delete_enabled"`
 	StoreConfig      json.RawMessage `json:"store_config"`
+	// Must match the server's "encryption" block, or the loaded messages stay
+	// in plaintext (which the server still reads).
+	Encryption json.RawMessage `json:"encryption"`
 }
 
 type theCard struct {
@@ -233,6 +236,10 @@ func main() {
 				log.Fatal("Failed to parse config file: ", err)
 			}
 		}
+	}
+
+	if err := store.SetEncryptionConfig(config.Encryption); err != nil {
+		log.Fatal("Invalid encryption config:", err)
 	}
 
 	err := store.Store.Open(1, config.StoreConfig)
