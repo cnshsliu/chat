@@ -3021,6 +3021,7 @@ func (t *Topic) replyGetData(sess *Session, asUid types.Uid, asChan bool, req *M
 
 	// Check if the user has permission to read the topic data
 	count := 0
+	var missing []types.Range
 	if userData := t.perUser[asUid]; (userData.modeGiven & userData.modeWant).IsReader() {
 		// Read messages from DB
 		messages, err := store.Messages.GetAll(t.name, asUid, msgOpts2storeOpts(req))
@@ -3032,6 +3033,15 @@ func (t *Topic) replyGetData(sess *Session, asUid types.Uid, asChan bool, req *M
 		// Push the list of messages to the client as {data}.
 		if messages != nil {
 			count = len(messages)
+			// Sequence numbers the client asked for but the server no longer
+			// has: deleted after everybody acknowledged them, or expired.
+			if req != nil && (req.Limit <= 0 || count < req.Limit) {
+				served := make([]int, 0, count)
+				for i := range messages {
+					served = append(served, messages[i].SeqId)
+				}
+				missing = missingRanges(requestedRanges(req, t.lastID), served, t.lastID)
+			}
 			if count > 0 {
 				outgoingMessages := make([]*ServerComMessage, count)
 				for i := range messages {
@@ -3061,14 +3071,31 @@ func (t *Topic) replyGetData(sess *Session, asUid types.Uid, asChan bool, req *M
 	}
 
 	// Inform the requester that all the data has been served.
+	params := map[string]any{"what": "data"}
+	if len(missing) > 0 {
+		params["missing"] = missing
+	}
 	if count == 0 {
-		sess.queueOut(NoContentParamsReply(msg, now, map[string]any{"what": "data"}))
+		sess.queueOut(NoContentParamsReply(msg, now, params))
 	} else {
-		sess.queueOut(NoErrDeliveredParams(msg.Id, msg.Original, now,
-			map[string]any{"what": "data", "count": count}))
+		params["count"] = count
+		sess.queueOut(NoErrDeliveredParams(msg.Id, msg.Original, now, params))
 	}
 
 	return nil
+}
+
+// requestedRanges returns the sequence windows a history request asks for:
+// the explicit ranges, or [since, before) with unbounded ends.
+func requestedRanges(req *MsgGetOpts, lastSeq int) []types.Range {
+	if len(req.IdRanges) > 0 {
+		out := make([]types.Range, 0, len(req.IdRanges))
+		for _, r := range req.IdRanges {
+			out = append(out, types.Range{Low: r.LowId, Hi: r.HiId})
+		}
+		return out
+	}
+	return []types.Range{{Low: req.SinceId, Hi: req.BeforeId}}
 }
 
 // replyGetTags returns topics' tags - tokens used for discovery.

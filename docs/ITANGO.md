@@ -36,6 +36,22 @@ requester); the session need not be attached. After a change the other
 members receive `{pres what="upd"}` and are expected to refetch the member
 list.
 
+### History that is gone: `missing` in the reply to `{get what="data"}`
+
+Because acknowledged and expired messages are deleted, a page of history can
+come back shorter than requested. The final `{ctrl}` of the request reports the
+sequence numbers it was asked for but no longer has, as half-open ranges:
+
+```
+{get topic=X data:{since:7, before:11}}
+{data seq:7}… {data seq:8}… {data seq:10}…
+{ctrl code:208 params:{what:"data", count:3, missing:[{low:9, hi:10}]}}
+```
+
+A client must record those as unavailable instead of asking for them again.
+Not reported when the page was cut by `limit`, or for windows longer than 4096
+sequence numbers.
+
 ### Agent-sent messages
 
 No protocol change: a message published by the member's agent carries a
