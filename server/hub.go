@@ -250,9 +250,15 @@ func (h *Hub) run() {
 				} else {
 					logs.Warn.Println("hub: invalid topic category for broadcast", dst.name)
 				}
-			} else if msg.Note == nil {
+			} else if msg.Note != nil {
+				// Topic is not loaded. Other notes are silently ignored, but a
+				// recv/read acknowledgement must still be persisted: a client that fetched
+				// missed messages and detached sends it precisely when the topic is gone
+				// from memory.
+				handleOfflineReadRecvNote(msg)
+			} else {
 				// Topic is unknown or offline.
-				// Note is silently ignored, all other messages are reported as accepted to prevent
+				// All other messages are reported as accepted to prevent
 				// clients from guessing valid topic names.
 
 				// TODO(gene): validate topic name, discarding invalid topics.

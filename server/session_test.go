@@ -1017,7 +1017,44 @@ func TestDispatchNoteBroadcastChanFull(t *testing.T) {
 	verifyResponseCodes(&r, []int{http.StatusServiceUnavailable}, t)
 }
 
+// A client that is not attached to the topic may not send typing notifications
+// or call events to it.
 func TestDispatchNoteOnNonSubscribedTopic(t *testing.T) {
+	for _, what := range []string{"kp", "kpa"} {
+		uid := types.Uid(1)
+		s := test_makeSession(uid)
+		wg := sync.WaitGroup{}
+		r := responses{}
+		wg.Add(1)
+		go s.testWriteLoop(&r, &wg)
+
+		destUid := types.Uid(2)
+		s.subs = make(map[string]*Subscription)
+
+		msg := &ClientComMessage{
+			Note: &MsgClientNote{
+				Topic: destUid.UserId(),
+				What:  what,
+			},
+		}
+
+		s.dispatch(msg)
+		close(s.send)
+		wg.Wait()
+
+		verifyResponseCodes(&r, []int{http.StatusConflict}, t)
+	}
+}
+
+// Read receipts sent by a client that is not attached to the topic are routed to
+// the hub, not rejected: the client fetched missed messages, detached, and now
+// acknowledges them. The hub forwards them to the topic, or persists them
+// directly when the topic is not loaded.
+func TestDispatchReadNoteOnNonAttachedTopicIsRouted(t *testing.T) {
+	hub := &Hub{routeCli: make(chan *ClientComMessage, 1), routeSrv: make(chan *ServerComMessage, 1)}
+	globals.hub = hub
+	defer func() { globals.hub = nil }()
+
 	uid := types.Uid(1)
 	s := test_makeSession(uid)
 	wg := sync.WaitGroup{}
@@ -1027,20 +1064,32 @@ func TestDispatchNoteOnNonSubscribedTopic(t *testing.T) {
 
 	destUid := types.Uid(2)
 	s.subs = make(map[string]*Subscription)
-
 	msg := &ClientComMessage{
+		AsUser:   uid.UserId(),
+		Original: destUid.UserId(),
 		Note: &MsgClientNote{
 			Topic: destUid.UserId(),
 			What:  "read",
 			SeqId: 5,
 		},
+		Timestamp: time.Now(),
 	}
 
-	s.dispatch(msg)
+	s.note(msg)
 	close(s.send)
 	wg.Wait()
 
-	verifyResponseCodes(&r, []int{http.StatusConflict}, t)
+	select {
+	case routed := <-hub.routeCli:
+		if routed.Note.What != "read" || routed.RcptTo != uid.P2PName(destUid) {
+			t.Errorf("wrong message routed to the hub: %+v", routed.Note)
+		}
+	default:
+		t.Fatalf("read note was not routed to the hub; replies: %+v", r.messages)
+	}
+	if len(r.messages) != 0 {
+		t.Errorf("session got an unexpected reply: %+v", r.messages)
+	}
 }
 
 func TestDispatchAccNew(t *testing.T) {
