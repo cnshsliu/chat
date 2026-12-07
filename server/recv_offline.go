@@ -85,6 +85,9 @@ func handleOfflineReadRecvNote(msg *ClientComMessage) {
 		}
 	}
 
+	// Every member has stored these messages locally: drop them from the server.
+	sweepDeliveredMessages(topicName, time.Time{})
+
 	// Let the user's other sessions know their new position.
 	seq, what := recv, "recv"
 	if read != sub.ReadSeqId {
@@ -126,6 +129,41 @@ func handleOfflineReadRecvNote(msg *ClientComMessage) {
 			SkipSid: msg.sess.sid,
 		}
 	}
+}
+
+// msgInactiveAfter is how long a member must have been offline before they no
+// longer hold messages on the server. Configurable: "deleted_delivered" group
+// of settings, see configType.
+var msgInactiveAfter = 30 * 24 * time.Hour
+
+// deliveredSweepInterval throttles the sweep in a loaded topic: it runs at most
+// this often per topic, so a busy chat does not run a DELETE per message.
+const deliveredSweepInterval = time.Second
+
+// sweepDeliveredMessages removes the messages of the topic that every active
+// member has acknowledged receiving. Silent by design: recipients keep their
+// local copies, so neither a dellog entry nor a {pres del} is issued.
+// 'last' is the time of the previous sweep; zero means "run now".
+// Returns true if the sweep ran.
+func sweepDeliveredMessages(topicName string, last time.Time) {
+	if !last.IsZero() && time.Since(last) < deliveredSweepInterval {
+		return
+	}
+	n, err := store.Messages.DeleteDelivered(topicName, time.Now().Add(-msgInactiveAfter))
+	if err != nil {
+		logs.Warn.Printf("topic[%s]: failed to delete acknowledged messages: %v", topicName, err)
+		return
+	}
+	if n > 0 {
+		logs.Info.Printf("topic[%s]: deleted %d acknowledged message(s)", topicName, n)
+	}
+}
+
+// Topic method variant: remembers when the sweep last ran.
+func (t *Topic) sweepDeliveredMessages() {
+	prev := t.deliveredSwept
+	t.deliveredSwept = time.Now()
+	sweepDeliveredMessages(t.name, prev)
 }
 
 // originalNameFor returns the name of the topic as the given user addresses it:

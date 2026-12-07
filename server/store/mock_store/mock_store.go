@@ -1043,6 +1043,21 @@ func (m *MockMessagesPersistenceInterface) EXPECT() *MockMessagesPersistenceInte
 	return m.recorder
 }
 
+// DeleteDelivered mocks base method.
+func (m *MockMessagesPersistenceInterface) DeleteDelivered(topic string, inactiveSince time.Time) (int, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteDelivered", topic, inactiveSince)
+	ret0, _ := ret[0].(int)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DeleteDelivered indicates an expected call of DeleteDelivered.
+func (mr *MockMessagesPersistenceInterfaceMockRecorder) DeleteDelivered(topic, inactiveSince interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteDelivered", reflect.TypeOf((*MockMessagesPersistenceInterface)(nil).DeleteDelivered), topic, inactiveSince)
+}
+
 // DeleteList mocks base method.
 func (m *MockMessagesPersistenceInterface) DeleteList(topic string, delID int, forUser types.Uid, msgDelAge time.Duration, ranges []types.Range) error {
 	m.ctrl.T.Helper()

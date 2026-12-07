@@ -1,8 +1,68 @@
 # iTango fork of Tinode — baseline
 
-Branch: `itango/postgres-only`. Upstream: `tinode/chat` master `fd8801cd` (API 0.25).
+Branch: `itango/delete-on-receipt` (on top of `itango/postgres-only`). Upstream: `tinode/chat` master `fd8801cd` (API 0.25).
 
 ## What changed versus upstream
+
+### Delete-on-receipt (branch `itango/delete-on-receipt`)
+
+Once every active member of a topic has acknowledged storing a message
+(`{note recv}`, `recvseqid`), the server physically deletes it. Recipients keep
+their local copies, so this is silent: no `dellog` entry, no `{pres del}`.
+
+- `server/recv_offline.go`: acknowledgements for topics that are **not loaded**
+  are no longer dropped. Upstream unloads a topic a few seconds after its last
+  session detaches and discarded every `{note}` to an unloaded topic, so a
+  client that fetched missed messages and then acknowledged them lost the ack.
+  They are now validated and persisted on the hub goroutine.
+- `Session.note`: a `read` note from a session that is not attached is routed
+  like `recv` instead of being rejected with 409.
+- `Adapter.MessageDeleteDelivered(topic, inactiveSince)`: deletes
+  `messages WHERE seqid <= MIN(recvseqid)` over the topic's live subscriptions
+  whose user was seen after `inactiveSince` (30 days, a package variable for
+  now). `filemsglinks` cascade, so attached files become garbage-collectable.
+- The sweep runs after each persisted acknowledgement, at most once per second
+  per loaded topic (`Topic.deliveredSwept`).
+
+Rules that follow from the decisions in the PRD:
+
+- **"Received" means any one device of the user** (D8): the sending device
+  already holds the message, so the sender's automatic `recvseqid` counts and
+  the sender's other devices do not hold anything back.
+- A member who has not acknowledged keeps everything after their position.
+- A member offline for more than 30 days (`users.lastseen`) no longer holds
+  messages back. `lastseen` is written when a session detaches; a user who
+  stays online for over 30 days without detaching is treated as inactive by
+  this rule.
+- Not covered here: time-based expiry (TTL), which is the next step.
+
+Known consequences:
+
+- A client paging history backwards can get a short or empty page while newer
+  messages exist; pages are bounded by `seqid`, not by "give me N messages".
+  `tinode-js`' behaviour here has not been checked.
+- A channel reader's subscription never advances `recvseqid`, so a topic with
+  channel readers keeps everything until TTL. Channels are to be disabled.
+
+### Tests
+
+- Unit: `recv_offline_test.go` (offline acknowledgement), `topic_test.go`
+  (`TestAckSweep*`), `session_test.go` (routing of `read` notes).
+- Adapter: `TestMessageDeleteDelivered` in `db/postgres/tests` (needs the
+  database from `itango.dev.yml`; `tests/test.conf` now points at 55432 and
+  the tests read it from the working directory at init, so `-config` does not
+  work): `go test -tags postgres ./server/db/postgres/tests/`.
+- End to end: `/tmp/wsload -apikey KEY -in /tmp/u.tsv -check-delivery` runs
+  five protocol-only checks (1:1 loaded, 1:1 unloaded, group with a member
+  that has not acknowledged, group fully acknowledged). All five fail on the
+  previous build and pass on this one.
+
+Performance after the change (same machine, same caveats as below): 1:1 with
+`-ack` (every received message acknowledged) reaches 2 521 msg/s at 500
+sessions and 2 127 msg/s at 2000 sessions, i.e. no cost of the sweep is
+visible. The numbers are higher than the baseline below, most likely because
+of machine state, not because of this change.
+
 
 - **PostgreSQL only.** The MySQL, MongoDB and RethinkDB adapters, their tests,
   compose files and config blocks are gone. `server/db/postgres/schema.sql` now

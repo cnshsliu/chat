@@ -1410,3 +1410,123 @@ func init() {
 	}
 	store.SetTestUidGenerator(*testData.UGen)
 }
+
+// TestMessageDeleteDelivered checks the physical removal of messages that every
+// active member has acknowledged. Self-contained: creates its own topic.
+func TestMessageDeleteDelivered(t *testing.T) {
+	const topic = "grpDelivTest"
+	const uActive, uStale, uGone, uDeleted, uAccDeleted = 9100001, 9100002, 9100003, 9100004, 9100005
+	now := time.Now()
+	stale := now.Add(-40 * 24 * time.Hour)
+
+	cleanup := func() {
+		db.Exec(ctx, "DELETE FROM messages WHERE topic=$1", topic)
+		db.Exec(ctx, "DELETE FROM subscriptions WHERE topic=$1", topic)
+		db.Exec(ctx, "DELETE FROM topics WHERE name=$1", topic)
+		db.Exec(ctx, "DELETE FROM users WHERE id = ANY($1)", []int64{uActive, uStale, uGone, uDeleted, uAccDeleted})
+	}
+	cleanup()
+	defer cleanup()
+
+	for _, u := range []struct {
+		id       int64
+		lastSeen any
+		state    int
+	}{
+		{uActive, now, 0},
+		{uStale, stale, 0},
+		{uGone, nil, 0}, // never seen: treated as active
+		{uDeleted, now, 0},
+		{uAccDeleted, now, int(types.StateDeleted)},
+	} {
+		if _, err := db.Exec(ctx,
+			`INSERT INTO users (id, createdat, updatedat, state, lastseen) VALUES ($1, $2, $2, $3, $4)`,
+			u.id, now, u.state, u.lastSeen); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(ctx,
+		`INSERT INTO topics (createdat, updatedat, touchedat, name, seqid) VALUES ($1, $1, $1, $2, 10)`,
+		now, topic); err != nil {
+		t.Fatal(err)
+	}
+	for seq := 1; seq <= 10; seq++ {
+		if _, err := db.Exec(ctx,
+			`INSERT INTO messages (createdat, updatedat, seqid, topic, "from", content) VALUES ($1, $1, $2, $3, $4, '"text"')`,
+			now, seq, topic, uActive); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subs := []struct {
+		user       int64
+		recv, read int
+		deleted    bool
+	}{
+		{uActive, 10, 10, false},
+		{uStale, 2, 1, false},      // offline for 40 days: does not hold messages back
+		{uGone, 6, 3, false},       // never detached: holds messages above 6
+		{uDeleted, 1, 1, true},     // left the topic: ignored
+		{uAccDeleted, 0, 0, false}, // account deleted: ignored
+	}
+	for _, s := range subs {
+		if _, err := db.Exec(ctx,
+			`INSERT INTO subscriptions (createdat, updatedat, deletedat, userid, topic, recvseqid, readseqid, modewant, modegiven)
+			 VALUES ($1, $1, $2, $3, $4, $5, $6, 'JRWPA', 'JRWPA')`,
+			now, map[bool]any{false: nil, true: now}[s.deleted], s.user, topic, s.recv, s.read); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	inactiveSince := now.Add(-30 * 24 * time.Hour)
+
+	// recvseqid is inclusive: received through that seqid. The watermark is the
+	// lowest recv of the members who still wait: 6.
+	n, err := adp.MessageDeleteDelivered(topic, inactiveSince)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 6 {
+		t.Errorf("first sweep: expected 6 deleted (seq 1..6), got %d", n)
+	}
+	var remaining []int
+	rows, err := db.Query(ctx, "SELECT seqid FROM messages WHERE topic=$1 ORDER BY seqid", topic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int
+		if err := rows.Scan(&seq); err != nil {
+			t.Fatal(err)
+		}
+		remaining = append(remaining, seq)
+	}
+	if fmt.Sprint(remaining) != "[7 8 9 10]" {
+		t.Errorf("remaining messages: got %v, want [7 8 9 10]", remaining)
+	}
+
+	// Nothing new was acknowledged: the second sweep is a no-op.
+	if n, err = adp.MessageDeleteDelivered(topic, inactiveSince); err != nil || n != 0 {
+		t.Errorf("second sweep: expected 0 deleted, got %d (%v)", n, err)
+	}
+
+	// The waiting member catches up: everything goes.
+	if _, err := db.Exec(ctx, "UPDATE subscriptions SET recvseqid=10 WHERE topic=$1 AND userid=$2", topic, uGone); err != nil {
+		t.Fatal(err)
+	}
+	if n, err = adp.MessageDeleteDelivered(topic, inactiveSince); err != nil || n != 4 {
+		t.Errorf("third sweep: expected 4 deleted, got %d (%v)", n, err)
+	}
+
+	// The topic's seqid counter is untouched: new messages keep getting 11, 12, ...
+	var seq int
+	if err := db.QueryRow(ctx, "SELECT seqid FROM topics WHERE name=$1", topic).Scan(&seq); err != nil || seq != 10 {
+		t.Errorf("topic seqid: expected 10, got %d (%v)", seq, err)
+	}
+
+	// No dellog was written: recipients keep their local copies.
+	var dellog int
+	if err := db.QueryRow(ctx, "SELECT COUNT(*) FROM dellog WHERE topic=$1", topic).Scan(&dellog); err != nil || dellog != 0 {
+		t.Errorf("dellog rows: expected 0, got %d (%v)", dellog, err)
+	}
+}

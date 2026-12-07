@@ -47,6 +47,9 @@ type Topic struct {
 	// ID of the deletion operation. Not an ID of the message.
 	delID int
 
+	// Last time the sweep over acknowledged messages was run for this topic.
+	deliveredSwept time.Time
+
 	// Total count of subscribers (excluding deleted).
 	// This is different from subsCount() for channels.
 	subCnt int
@@ -154,6 +157,9 @@ type perUserData struct {
 	readID int
 	// ID of the latest Delete operation
 	delID int
+
+	// Last time the sweep over acknowledged messages was run for this topic.
+	deliveredSwept time.Time
 
 	private any
 
@@ -1344,6 +1350,9 @@ func (t *Topic) handleNoteBroadcast(msg *ClientComMessage) {
 			logs.Warn.Printf("topic[%s]: failed to update SeqRead/Recv counter: %v", t.name, err)
 			return
 		}
+
+		// Every member has stored these messages locally: drop them from the server.
+		t.sweepDeliveredMessages()
 
 		// Read/recv updated: notify user's other sessions of the change
 		t.presPubMessageCount(asUid, mode, read, recv, msg.sess.sid)

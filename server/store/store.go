@@ -668,6 +668,9 @@ func (subsMapper) Delete(topic string, user types.Uid) error {
 type MessagesPersistenceInterface interface {
 	Save(msg *types.Message, attachmentURLs []string, readBySender bool) (error, bool)
 	DeleteList(topic string, delID int, forUser types.Uid, msgDelAge time.Duration, ranges []types.Range) error
+	// DeleteDelivered physically removes the messages of the topic that every
+	// active member has acknowledged receiving and returns the number deleted.
+	DeleteDelivered(topic string, inactiveSince time.Time) (int, error)
 	GetAll(topic string, forUser types.Uid, opt *types.QueryOpt) ([]types.Message, error)
 	GetDeleted(topic string, forUser types.Uid, opt *types.QueryOpt) ([]types.Range, int, error)
 }
@@ -768,6 +771,11 @@ func (messagesMapper) DeleteList(topic string, delID int, forUser types.Uid, msg
 	}
 
 	return err
+}
+
+// DeleteDelivered physically removes messages every active member has acknowledged.
+func (messagesMapper) DeleteDelivered(topic string, inactiveSince time.Time) (int, error) {
+	return adp.MessageDeleteDelivered(topic, inactiveSince)
 }
 
 // GetAll returns multiple messages.

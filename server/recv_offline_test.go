@@ -31,6 +31,11 @@ func newOfflineNoteFixture(t *testing.T) *offlineNoteFixture {
 
 func (f *offlineNoteFixture) tearDown() { f.helper.tearDown() }
 
+// expectSweep accepts the sweep that follows a persisted acknowledgement.
+func (f *offlineNoteFixture) expectSweep() *gomock.Call {
+	return f.helper.mm.EXPECT().DeleteDelivered(f.topic, gomock.Any()).Return(0, nil)
+}
+
 func (f *offlineNoteFixture) expectOwnSub(recv, read int, mode types.AccessMode) *gomock.Call {
 	return f.helper.ss.EXPECT().Get(f.topic, f.from, false).Return(&types.Subscription{
 		User: f.from.UserId(), Topic: f.topic,
@@ -83,6 +88,7 @@ func TestOfflineRecvNoteIsPersisted(t *testing.T) {
 	f.expectOwnSub(2, 1, types.ModeCFull)
 	f.expectTopicSeq()
 	f.expectUpdate(map[string]any{"RecvSeqId": 6})
+	f.expectSweep()
 	f.expectPeers(types.ModeCFull)
 
 	handleOfflineReadRecvNote(f.note("recv", 6))
@@ -109,6 +115,7 @@ func TestOfflineReadNoteIsPersisted(t *testing.T) {
 	f.expectOwnSub(8, 2, types.ModeCFull)
 	f.expectTopicSeq()
 	f.expectUpdate(map[string]any{"ReadSeqId": 5})
+	f.expectSweep()
 	f.expectPeers(types.ModeCFull)
 
 	handleOfflineReadRecvNote(f.note("read", 5))
@@ -206,6 +213,7 @@ func TestOfflineNoteSkipsPeerWithoutPresence(t *testing.T) {
 		{User: f.from.UserId(), Topic: f.topic},
 		{User: f.to.UserId(), Topic: f.topic, ModeWant: types.ModeRead, ModeGiven: types.ModeRead},
 	}, nil)
+	f.expectSweep()
 
 	handleOfflineReadRecvNote(f.note("recv", 6))
 	f.helper.finish()

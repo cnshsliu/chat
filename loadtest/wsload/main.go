@@ -41,27 +41,32 @@ import (
 )
 
 var (
-	flagAPIKey  = flag.String("apikey", "", "API key (X-Tinode-APIKey), required")
-	flagWS      = flag.String("url", "ws://localhost:6060", "base WebSocket URL; the client endpoint is <url>/v0/channels")
-	flagHTTP    = flag.String("http", "http://localhost:6060", "base HTTP URL, used only to read expvar; empty to skip")
-	flagSetup   = flag.Bool("setup", false, "create -count users and one group, write ids to -out, then exit")
-	flagIn      = flag.String("in", "users.tsv", "ids file written by -setup")
-	flagOut     = flag.String("out", "users.tsv", "ids file to write with -setup")
-	flagPrefix  = flag.String("prefix", "load", "user i logs in as <prefix><i> with password <prefix><i>123")
-	flagCount   = flag.Int("count", 0, "-setup: number of users to create")
-	flagConc    = flag.Int("concurrency", 20, "-setup: parallel connections used while creating users")
-	flagN       = flag.Int("n", 100, "number of concurrent sessions")
-	flagRamp    = flag.Int("ramp", 10, "ramp-up period in seconds")
-	flagMsgs    = flag.Int("msgs", 10, "messages published per session")
-	flagPause   = flag.Int("interval", 200, "max random pause between publishes, ms")
-	flagMode    = flag.String("mode", "p2p", "p2p | group | me")
-	flagHold    = flag.Int("hold", 0, "seconds to keep sessions connected after publishing")
-	flagTimeout = flag.Int("timeout", 30, "per-request timeout in seconds")
-	flagDebug   = flag.Bool("debug", false, "print raw messages of the first two sessions to stderr")
+	flagAPIKey   = flag.String("apikey", "", "API key (X-Tinode-APIKey), required")
+	flagWS       = flag.String("url", "ws://localhost:6060", "base WebSocket URL; the client endpoint is <url>/v0/channels")
+	flagHTTP     = flag.String("http", "http://localhost:6060", "base HTTP URL, used only to read expvar; empty to skip")
+	flagAck      = flag.Bool("ack", false, "send {note recv} after each received message, like a real client")
+	flagDelivery = flag.Bool("check-delivery", false, "run the delete-on-receipt end-to-end check and exit")
+	flagSetup    = flag.Bool("setup", false, "create -count users and one group, write ids to -out, then exit")
+	flagIn       = flag.String("in", "users.tsv", "ids file written by -setup")
+	flagOut      = flag.String("out", "users.tsv", "ids file to write with -setup")
+	flagPrefix   = flag.String("prefix", "load", "user i logs in as <prefix><i> with password <prefix><i>123")
+	flagCount    = flag.Int("count", 0, "-setup: number of users to create")
+	flagConc     = flag.Int("concurrency", 20, "-setup: parallel connections used while creating users")
+	flagN        = flag.Int("n", 100, "number of concurrent sessions")
+	flagRamp     = flag.Int("ramp", 10, "ramp-up period in seconds")
+	flagMsgs     = flag.Int("msgs", 10, "messages published per session")
+	flagPause    = flag.Int("interval", 200, "max random pause between publishes, ms")
+	flagMode     = flag.String("mode", "p2p", "p2p | group | me")
+	flagHold     = flag.Int("hold", 0, "seconds to keep sessions connected after publishing")
+	flagTimeout  = flag.Int("timeout", 30, "per-request timeout in seconds")
+	flagDebug    = flag.Bool("debug", false, "print raw messages of the first two sessions to stderr")
 )
 
 // idsFile is split by tabs: "index<TAB>uid". The group is "group<TAB>topic".
 const groupKey = "group"
+
+// deliveredSweepInterval mirrors the server's throttle of the delivered-messages sweep.
+const deliveredSweepInterval = time.Second
 
 type counters struct {
 	mu                    sync.Mutex
@@ -114,6 +119,7 @@ type client struct {
 	in      chan map[string]any
 	pending []map[string]any // {data} messages consumed while waiting for a {ctrl}
 	uid     string
+	lastSeq int // seq of the last {data} seen by countData
 	c       *counters
 	nextID  int
 }
@@ -441,31 +447,62 @@ func isOurData(m map[string]any, marker string) bool {
 	return strings.Contains(s, marker)
 }
 
-// waitData waits for the echo of our own message.
-func waitData(cl *client, marker string) error {
+// countData waits for up to n {data} messages (1.5s of silence ends it) and
+// returns how many arrived.
+func countData(cl *client, n int) int {
+	got := 0
+	deadline := time.After(1500 * time.Millisecond)
+	for got < n {
+		select {
+		case m, ok := <-cl.in:
+			if !ok {
+				return got
+			}
+			if d, isData := m["data"].(map[string]any); isData {
+				got++
+				cl.lastSeq = dataSeq(m)
+				_ = d
+				deadline = time.After(1500 * time.Millisecond)
+			}
+		case <-deadline:
+			return got
+		}
+	}
+	return got
+}
+
+// dataSeq returns the server-assigned seq of a {data} message.
+func dataSeq(m map[string]any) int {
+	d, _ := m["data"].(map[string]any)
+	seq, _ := d["seq"].(float64)
+	return int(seq)
+}
+
+// waitData waits for the echo of our own message and returns its server seq.
+func waitData(cl *client, marker string) (int, error) {
 	deadline := time.After(time.Duration(*flagTimeout) * time.Second)
 	for {
 		if len(cl.pending) > 0 {
 			m := cl.pending[0]
 			cl.pending = cl.pending[1:]
 			if isOurData(m, marker) {
-				return nil
+				return dataSeq(m), nil
 			}
 			continue
 		}
 		select {
 		case m, ok := <-cl.in:
 			if !ok {
-				return fmt.Errorf("connection closed")
+				return 0, fmt.Errorf("connection closed")
 			}
 			if isOurData(m, marker) {
-				return nil
+				return dataSeq(m), nil
 			}
 			if _, isData := m["data"]; !isData {
 				cl.pending = append(cl.pending, m)
 			}
 		case <-deadline:
-			return fmt.Errorf("timeout waiting for data")
+			return 0, fmt.Errorf("timeout waiting for data")
 		}
 	}
 }
@@ -554,10 +591,16 @@ func runLoad(users []string, group string) {
 					c.inc(&c.pubBad)
 					return
 				}
-				if err := waitData(cl, marker); err != nil {
+				seq, err := waitData(cl, marker)
+				if err != nil {
 					c.errf("echo: %v", err)
 					c.inc(&c.pubBad)
 					return
+				}
+				if *flagAck {
+					// Fire-and-forget, as real clients do.
+					cl.ws.WriteJSON(map[string]any{"note": map[string]any{
+						"topic": dst, "what": "recv", "seq": seq}})
 				}
 				c.inc(&c.pubOK)
 				c.mu.Lock()
@@ -651,9 +694,181 @@ func main() {
 		runSetup()
 		return
 	}
+	if *flagDelivery {
+		users, group, err := loadIDs(*flagIn)
+		if err != nil {
+			log.Fatalf("cannot read ids file: %v (run with -setup first)", err)
+		}
+		runDeliveryCheck(users, group)
+		return
+	}
 	users, group, err := loadIDs(*flagIn)
 	if err != nil {
 		log.Fatalf("cannot read ids file: %v (run with -setup first)", err)
 	}
 	runLoad(users, group)
+}
+
+// runDeliveryCheck verifies delete-on-receipt through the protocol only.
+//
+//  1. 1:1, topic loaded: B acknowledges -> A's history is empty.
+//  2. 1:1, topic unloaded: both detach, B acknowledges without attaching -> history is empty.
+//  3. Group of three: one member has not acknowledged -> messages stay; once they do -> gone.
+func runDeliveryCheck(users []string, groupUnused string) {
+	c := &counters{}
+	group := groupUnused
+	mustLogin := func(i int) *client {
+		u := fmt.Sprintf("%s%d", *flagPrefix, i)
+		cl, err := login(i, u, u+"123", c)
+		if err != nil {
+			log.Fatalf("login %s: %v", u, err)
+		}
+		return cl
+	}
+	attach := func(cl *client, topic string) {
+		if _, err := cl.call("sub", map[string]any{"topic": topic, "get": map[string]any{"what": "desc"}}); err != nil {
+			log.Fatalf("attach: %v", err)
+		}
+	}
+	detach := func(cl *client, topic string) {
+		if _, err := cl.call("leave", map[string]any{"topic": topic}); err != nil {
+			log.Fatalf("leave: %v", err)
+		}
+	}
+	// leaveAndClose detaches first: the topic must unload once nobody is attached.
+	leaveAndClose := func(cl *client, topic string) {
+		detach(cl, topic)
+		cl.close()
+	}
+	// publish sends messages and returns the server seq of the last one.
+	publish := func(cl *client, topic string, from, to int) int {
+		last := 0
+		for k := from; k < to; k++ {
+			marker := fmt.Sprintf("[check %d]", k)
+			if _, err := cl.call("pub", map[string]any{"topic": topic, "content": "msg " + marker}); err != nil {
+				log.Fatalf("pub: %v", err)
+			}
+			seq, err := waitData(cl, marker)
+			if err != nil {
+				log.Fatalf("echo: %v", err)
+			}
+			last = seq
+		}
+		return last
+	}
+	// historyCount re-attaches and counts the {data} messages the server still has.
+	historyCount := func(i int, topic string) int {
+		cl := mustLogin(i)
+		defer cl.close()
+		cl.call("sub", map[string]any{"topic": topic, "get": map[string]any{"what": "data"}})
+		n := 0
+		deadline := time.After(1500 * time.Millisecond)
+		for {
+			select {
+			case m, ok := <-cl.in:
+				if !ok {
+					return n
+				}
+				if d, isData := m["data"].(map[string]any); isData {
+					n++
+					if *flagDebug && n <= 3 {
+						fmt.Fprintf(os.Stderr, "history[%d]: topic=%v seq=%v ts=%v\n", n, d["topic"], d["seq"], d["ts"])
+					}
+					deadline = time.After(1500 * time.Millisecond)
+				}
+			case <-deadline:
+				return n
+			}
+		}
+	}
+	ack := func(cl *client, topic string, seq int) {
+		if err := cl.ws.WriteJSON(map[string]any{"note": map[string]any{
+			"topic": topic, "what": "recv", "seq": seq}}); err != nil {
+			log.Fatal(err)
+		}
+	}
+	expect := func(stage string, got, want int) {
+		status := "ok  "
+		if got != want {
+			status = "FAIL"
+		}
+		fmt.Printf("%s %-52s history=%d (want %d)\n", status, stage, got, want)
+		if got != want {
+			os.Exit(1)
+		}
+	}
+
+	a, b := users[0], users[1]
+
+	// 1. Loaded topic.
+	A, B := mustLogin(0), mustLogin(1)
+	attach(A, b)
+	attach(B, a)
+	seq := publish(A, b, 0, 5)
+	// B drains what it received before acknowledging.
+	if n := countData(B, 5); n < 5 {
+		log.Fatalf("B received %d of 5 messages", n)
+	}
+	time.Sleep(deliveredSweepInterval + 500*time.Millisecond)
+	ack(B, a, seq)
+	time.Sleep(deliveredSweepInterval + 500*time.Millisecond)
+	leaveAndClose(A, b)
+	leaveAndClose(B, a)
+	expect("1:1, loaded, B acknowledged", historyCount(0, b), 0)
+
+	// 2. Unloaded topic: nobody attached when the acknowledgement arrives.
+	A, B = mustLogin(0), mustLogin(1)
+	attach(A, b)
+	attach(B, a)
+	seq = publish(A, b, 10, 13)
+	if n := countData(B, 3); n < 3 {
+		log.Fatalf("B received %d of 3 messages", n)
+	}
+	leaveAndClose(A, b)
+	leaveAndClose(B, a)
+	fmt.Println("     waiting for the topic to unload...")
+	time.Sleep(7 * time.Second)
+	B = mustLogin(1) // logged in, not attached
+	ack(B, a, seq)
+	time.Sleep(500 * time.Millisecond)
+	B.close()
+	expect("1:1, unloaded, B acknowledged", historyCount(0, b), 0)
+	expect("1:1, unloaded, B acknowledged (B's own view)", historyCount(1, a), 0)
+
+	// 3. Group: the third member has not acknowledged yet.
+	G, H, I := mustLogin(0), mustLogin(1), mustLogin(2)
+	// A dedicated group, so old messages of the shared load-test group do not
+	// interfere.
+	r, err := G.call("sub", map[string]any{"topic": "new",
+		"desc": map[string]any{"public": map[string]any{"fn": "wsload delivery check"}}})
+	if err != nil {
+		log.Fatalf("create group: %v", err)
+	}
+	group = r.topic
+	for _, uid := range users[1:3] {
+		if _, err := G.call("set", map[string]any{"topic": group, "sub": map[string]any{"user": uid}}); err != nil {
+			log.Fatalf("add member: %v", err)
+		}
+	}
+	for _, cl := range []*client{H, I} { // G is attached by creating the group
+		attach(cl, group)
+	}
+	gseq := publish(G, group, 20, 23)
+	if n := countData(H, 3); n < 3 {
+		log.Fatalf("H received %d of 3 messages", n)
+	}
+	ack(H, group, gseq)
+	time.Sleep(deliveredSweepInterval + 500*time.Millisecond)
+	leaveAndClose(G, group)
+	leaveAndClose(H, group)
+	leaveAndClose(I, group)
+	expect("group, one of three members has not acknowledged", historyCount(0, group), 3)
+
+	I = mustLogin(2)
+	attach(I, group)
+	ack(I, group, gseq)
+	time.Sleep(deliveredSweepInterval + 500*time.Millisecond)
+	leaveAndClose(I, group)
+	expect("group, all members acknowledged", historyCount(1, group), 0)
+	fmt.Println("all delivery checks passed")
 }

@@ -2904,6 +2904,37 @@ func (a *adapter) MessageDeleteList(topic string, toDel *t.DelMessage) (err erro
 	return tx.Commit(ctx)
 }
 
+// MessageDeleteDelivered physically removes the messages of the topic that
+// every active member has acknowledged receiving, and returns the number of
+// deleted rows. See the Adapter interface for the contract.
+//
+// No dellog entry is written and no {pres del} is implied: the recipients keep
+// their local copies, and a {pres del} would make them remove those.
+func (a *adapter) MessageDeleteDelivered(topic string, inactiveSince time.Time) (int, error) {
+	ctx, cancel := a.getContextForTx()
+	if cancel != nil {
+		defer cancel()
+	}
+
+	tag, err := a.db.Exec(ctx, `
+		WITH watermark AS (
+			SELECT COALESCE(MIN(s.recvseqid), 0) AS seq
+			FROM subscriptions s
+			JOIN users u ON u.id = s.userid
+			WHERE s.topic = $1
+				AND s.deletedat IS NULL
+				AND u.state <> $3
+				AND (u.lastseen IS NULL OR u.lastseen > $2)
+		)
+		DELETE FROM messages
+		WHERE topic = $1 AND seqid <= (SELECT seq FROM watermark)`,
+		topic, inactiveSince, t.StateDeleted)
+	if err != nil {
+		return 0, err
+	}
+	return int(tag.RowsAffected()), nil
+}
+
 func deviceHasher(deviceID string) string {
 	// Generate custom key as [64-bit hash of device id] to ensure predictable
 	// length of the key

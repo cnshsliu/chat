@@ -164,6 +164,11 @@ type Adapter interface {
 	// MessageDeleteList marks messages as deleted.
 	// Soft- or Hard- is defined by forUser value: forUser.IsZero == true is hard.
 	MessageDeleteList(topic string, toDel *t.DelMessage) error
+	// MessageDeleteDelivered physically removes messages of the topic that every
+	// active member has acknowledged receiving (recvseqid), and returns the
+	// number of deleted rows. Members whose user has not been seen since
+	// inactiveSince do not hold messages back.
+	MessageDeleteDelivered(topic string, inactiveSince time.Time) (int, error)
 	// MessageGetDeleted returns a list of deleted message Ids.
 	MessageGetDeleted(topic string, forUser t.Uid, opts *t.QueryOpt) ([]t.DelMessage, error)
 

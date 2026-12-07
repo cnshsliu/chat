@@ -748,6 +748,8 @@ func TestHandleBroadcastInfoP2P(t *testing.T) {
 	helper := TopicTestHelper{}
 	helper.setUp(t, numUsers, types.TopicCatP2P, topicName, true)
 	defer helper.tearDown()
+	// Acknowledging a receipt makes the topic sweep delivered messages; not under test here.
+	helper.mm.EXPECT().DeleteDelivered(gomock.Any(), gomock.Any()).Return(0, nil).AnyTimes()
 	// Pretend we have 10 messages.
 	helper.topic.lastID = 10
 	// uid1 notifies uid2 that uid1 has read messages up to seqid 8.
@@ -1172,6 +1174,8 @@ func TestHandleBroadcastInfoChannelProcessing(t *testing.T) {
 	helper.setUp(t, numUsers, types.TopicCatGrp, topicName, true)
 	helper.topic.isChan = true
 	defer helper.tearDown()
+	// Acknowledging a receipt makes the topic sweep delivered messages; not under test here.
+	helper.mm.EXPECT().DeleteDelivered(gomock.Any(), gomock.Any()).Return(0, nil).AnyTimes()
 	// Pretend we have 10 messages.
 	helper.topic.lastID = 10
 	// uid1 notifies uid2 that uid1 has read messages up to seqid 11.
@@ -3074,6 +3078,8 @@ func TestHandleBroadcastInfoChannelWithMultipleReaders(t *testing.T) {
 	helper.setUp(t, numUsers, types.TopicCatGrp, topicName, true)
 	helper.topic.isChan = true
 	defer helper.tearDown()
+	// Acknowledging a receipt makes the topic sweep delivered messages; not under test here.
+	helper.mm.EXPECT().DeleteDelivered(gomock.Any(), gomock.Any()).Return(0, nil).AnyTimes()
 	helper.topic.lastID = 15
 
 	readId := 12
@@ -3530,4 +3536,72 @@ func TestMain(m *testing.M) {
 	// Set max subscriber count to effective infinity.
 	globals.maxSubscriberCount = 1_000_000_000
 	os.Exit(m.Run())
+}
+
+// A recv acknowledgement from the last member makes the topic delete the
+// messages everybody has stored locally.
+func TestAckSweepDeletesDeliveredMessages(t *testing.T) {
+	helper := TopicTestHelper{}
+	helper.setUp(t, 2, types.TopicCatP2P, "usrP2P" /*attach=*/, true)
+	defer helper.tearDown()
+	helper.topic.lastID = 10
+	from, to := helper.uids[0], helper.uids[1]
+
+	helper.ss.EXPECT().Update("usrP2P", from, gomock.Any()).Return(nil)
+	gomock.InOrder(
+		helper.mm.EXPECT().DeleteDelivered("usrP2P", gomock.Any()).Return(3, nil),
+	)
+
+	msg := &ClientComMessage{
+		AsUser: from.UserId(), Original: to.UserId(), RcptTo: "usrP2P", Timestamp: time.Now(),
+		Note: &MsgClientNote{Topic: to.UserId(), What: "recv", SeqId: 10},
+		sess: helper.sessions[0],
+	}
+	helper.topic.handleClientMsg(msg)
+	helper.finish()
+}
+
+// The sweep is throttled: a second acknowledgement right after the first does
+// not hit the database again.
+func TestAckSweepIsThrottled(t *testing.T) {
+	helper := TopicTestHelper{}
+	helper.setUp(t, 2, types.TopicCatP2P, "usrP2P" /*attach=*/, true)
+	defer helper.tearDown()
+	helper.topic.lastID = 10
+	from, to := helper.uids[0], helper.uids[1]
+
+	helper.ss.EXPECT().Update("usrP2P", from, gomock.Any()).Return(nil).Times(2)
+	// Exactly one sweep for two acknowledgements.
+	helper.mm.EXPECT().DeleteDelivered("usrP2P", gomock.Any()).Return(0, nil).Times(1)
+
+	for seq := 9; seq <= 10; seq++ {
+		helper.topic.handleClientMsg(&ClientComMessage{
+			AsUser: from.UserId(), Original: to.UserId(), RcptTo: "usrP2P", Timestamp: time.Now(),
+			Note: &MsgClientNote{Topic: to.UserId(), What: "recv", SeqId: seq},
+			sess: helper.sessions[0],
+		})
+	}
+	helper.finish()
+}
+
+// A failed sweep must not break the acknowledgement flow.
+func TestAckSweepErrorIsNotFatal(t *testing.T) {
+	helper := TopicTestHelper{}
+	helper.setUp(t, 2, types.TopicCatP2P, "usrP2P" /*attach=*/, true)
+	defer helper.tearDown()
+	helper.topic.lastID = 10
+	from, to := helper.uids[0], helper.uids[1]
+
+	helper.ss.EXPECT().Update("usrP2P", from, gomock.Any()).Return(nil)
+	helper.mm.EXPECT().DeleteDelivered("usrP2P", gomock.Any()).Return(0, types.ErrInternal)
+
+	helper.topic.handleClientMsg(&ClientComMessage{
+		AsUser: from.UserId(), Original: to.UserId(), RcptTo: "usrP2P", Timestamp: time.Now(),
+		Note: &MsgClientNote{Topic: to.UserId(), What: "recv", SeqId: 10},
+		sess: helper.sessions[0],
+	})
+	helper.finish()
+	if read := helper.topic.perUser[from].recvID; read != 10 {
+		t.Errorf("recv counter not advanced: %d", read)
+	}
 }
