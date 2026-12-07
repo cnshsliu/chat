@@ -21,11 +21,11 @@ LABEL version=$VERSION
 
 # Build-time options.
 
-# Database selector. Builds for MySQL by default.
-# Alternatively use one of: postgres mongodb rethinkdb for a corresponsing
-# DB backend or alldbs to build a generic Tinode docker image, for example:
+# Database selector. Only PostgreSQL is supported.
+# Use postgres.
+#
 # `--build-arg TARGET_DB=postgres` to build for PostgreSQL.
-ARG TARGET_DB=mysql
+ARG TARGET_DB=postgres
 ENV TARGET_DB=$TARGET_DB
 
 # Runtime options.

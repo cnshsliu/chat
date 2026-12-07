@@ -34,7 +34,7 @@ fi
 if [ "$db" ]; then
   dbtags=( "$db" )
 else
-  dbtags=( mysql postgres mongodb rethinkdb alldbs )
+  dbtags=( postgres )
 fi
 
 # Build an images for various DB backends

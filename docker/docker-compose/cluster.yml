@@ -1,6 +1,6 @@
 # Reference configuration for a simple 3-node Tinode cluster.
 # Includes:
-# * Mysql database
+# * PostgreSQL database
 # * 3 Tinode servers
 # * 3 exporters
 
@@ -20,11 +20,11 @@ x-exporter:
   restart: always
 
 x-tinode-env-vars: &tinode-env-vars
-  "STORE_USE_ADAPTER": "mysql"
+  "STORE_USE_ADAPTER": "postgres"
   "PPROF_URL": "/pprof"
   # You can provide your own tinode config by setting EXT_CONFIG env var and binding your configuration file to
   # "EXT_CONFIG": "/etc/tinode/tinode.conf"
-  "WAIT_FOR": "mysql:3306"
+  "WAIT_FOR": "postgres:5432"
   # Push notifications.
   # Modify as appropriate.
   # Tinode Push Gateway configuration.
@@ -65,16 +65,16 @@ x-exporter-env-vars: &exporter-env-vars
 
 services:
   db:
-    image: mysql:8.4.13
-    container_name: mysql
+    image: postgres:17-bookworm
+    container_name: postgres
     restart: always
     # Use your own volume.
     # volumes:
-    #   - <mysql directory in your file system>:/var/lib/mysql
+    #   - <postgres directory in your file system>:/var/lib/postgresql/data
     environment:
-      - MYSQL_ALLOW_EMPTY_PASSWORD=yes
+      - POSTGRES_PASSWORD=postgres
     healthcheck:
-      test: ["CMD", "mysqladmin" ,"ping", "-h", "localhost"]
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
       timeout: 5s
       retries: 10
 

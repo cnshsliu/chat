@@ -14,8 +14,8 @@ goarc=( amd64 arm64 amd64 amd64 arm64 )
 buildCount=${#goplat[@]}
 
 # Supported database tags
-dbadapters=( mysql mongodb rethinkdb postgres )
-dbtags=( ${dbadapters[@]} alldbs )
+dbadapters=( postgres )
+dbtags=( ${dbadapters[@]} )
 
 for line in $@; do
   eval "$line"

@@ -10,10 +10,7 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/tinode/chat/server/db/mongodb"
-	_ "github.com/tinode/chat/server/db/mysql"
 	_ "github.com/tinode/chat/server/db/postgres"
-	_ "github.com/tinode/chat/server/db/rethinkdb"
 	"github.com/tinode/chat/server/logs"
 	_ "github.com/tinode/chat/server/media/fs"
 	"github.com/tinode/chat/server/store"

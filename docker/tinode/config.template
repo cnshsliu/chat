@@ -73,22 +73,9 @@
 		"max_results": 1024,
 		"use_adapter": "$STORE_USE_ADAPTER",
 		"adapters": {
-			"mysql": {
-				"database": "tinode",
-				"dsn": "$MYSQL_DSN"
-			},
 			"postgres": {
 				"database": "tinode",
 				"dsn": "$POSTGRES_DSN"
-			},
-			"rethinkdb": {
-				"database": "tinode",
-				"addresses": "rethinkdb"
-			},
-			"mongodb": {
-				"database": "tinode",
-				"addresses": "mongodb",
-				"replica_set": "rs0"
 			}
 		}
 	},
