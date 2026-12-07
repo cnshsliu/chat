@@ -1391,6 +1391,11 @@ func init() {
 		log.Fatal("Failed to parse config file:", err)
 	}
 
+	// In CI the database is not on the port of the checked-in test.conf.
+	if dsn := os.Getenv("TINODE_TEST_DSN"); dsn != "" {
+		config.Adapters["postgres"], _ = json.Marshal(map[string]string{"database": "tinode_test", "dsn": dsn})
+	}
+
 	if adp == nil {
 		log.Fatal("Database adapter is missing")
 	}

@@ -1,0 +1,61 @@
+# Build and test on every push (requirement R-T3 of the PRD): compile, unit
+# tests, database tests against PostgreSQL, and an end-to-end smoke run of the
+# real server with wsload.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      TINODE_TEST_DSN: postgresql://postgres:postgres@localhost:5432/tinode_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: |
+          go build -tags postgres -o /tmp/tinode ./server
+          go build -tags postgres -o /tmp/tinode-db ./tinode-db
+          go build -o /tmp/wsload ./loadtest/wsload
+          go build ./...
+      - name: Vet
+        run: go vet ./server/ ./server/auth/... ./server/store/... ./server/drafty/ ./server/media/... ./tinode-db/ ./loadtest/wsload/
+      - name: Unit tests (result)
+        run: go test ./server/ ./server/auth/... ./server/store/... ./server/drafty/ ./server/media/... ./server/ringhash/ -count=1
+      - name: Database tests
+        run: go test -tags postgres ./server/db/postgres/tests/ -count=1
+      - name: Smoke test (real server)
+        run: |
+          set -e
+          psql postgresql://postgres:postgres@localhost:5432/postgres -c "CREATE DATABASE tinode"
+          /tmp/tinode-db -config=itango/tinode.ci.conf
+          cd server
+          /tmp/tinode -config=../itango/tinode.ci.conf -static_data=../itango/static > /tmp/tinode.log 2>&1 &
+          for i in $(seq 1 30); do nc -z localhost 6060 && break; sleep 1; done
+          cd ..
+          KEY=AQEAAAABAAD_rAp4DJh05a1HAwFT3A6K
+          openssl genrsa -out /tmp/idp.pem 2048
+          /tmp/wsload -apikey "$KEY" -setup -count 20 -out /tmp/u.tsv
+          /tmp/wsload -apikey "$KEY" -in /tmp/u.tsv -check-delivery
+          /tmp/wsload -apikey "$KEY" -in /tmp/u.tsv -check-aux
+          /tmp/wsload -apikey "$KEY" -check-oidc /tmp/idp.pem
+          /tmp/wsload -apikey "$KEY" -in /tmp/u.tsv -n 50 -msgs 20 -interval 0 -ramp 2 -ack
+          cat /tmp/tinode.log | grep -E "^E|encryption|retention" || true
