@@ -21,13 +21,21 @@ package main
 
 import (
 	"bufio"
+	"crypto"
+	crand "crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"regexp"
@@ -35,6 +43,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -46,6 +55,7 @@ var (
 	flagHTTP     = flag.String("http", "http://localhost:6060", "base HTTP URL, used only to read expvar; empty to skip")
 	flagAck      = flag.Bool("ack", false, "send {note recv} after each received message, like a real client")
 	flagHistory  = flag.String("history", "", "attach to the 1:1 chat with the next user and report how many messages the server still has; argument: user index")
+	flagOIDCKey  = flag.String("check-oidc", "", "run a miniature OpenID Connect provider with this RSA key (PEM file) and check external login, then exit")
 	flagDelivery = flag.Bool("check-delivery", false, "run the delete-on-receipt end-to-end check and exit")
 	flagSetup    = flag.Bool("setup", false, "create -count users and one group, write ids to -out, then exit")
 	flagIn       = flag.String("in", "users.tsv", "ids file written by -setup")
@@ -737,6 +747,10 @@ func main() {
 		fmt.Printf("user %d, chat with user %d: server returned %d messages, %d with text content\n", i, i+1, n, plain)
 		return
 	}
+	if *flagOIDCKey != "" {
+		runOidcCheck()
+		return
+	}
 	if *flagDelivery {
 		users, group, err := loadIDs(*flagIn)
 		if err != nil {
@@ -914,4 +928,183 @@ func runDeliveryCheck(users []string, groupUnused string) {
 	leaveAndClose(I, group)
 	expect("group, all members acknowledged", historyCount(1, group), 0)
 	fmt.Println("all delivery checks passed")
+}
+
+// ---- External login (OpenID Connect) check ---------------------------------
+
+// The test provider's coordinates; they must match "auth_config.oidc" of the
+// server configuration.
+const (
+	oidcIssuer   = "http://localhost:8099"
+	oidcAudience = "itango"
+)
+
+// testIdp is a miniature identity provider: one RSA signing key published as
+// a JWKS document, and a token mint.
+type testIdp struct {
+	key  *rsa.PrivateKey
+	hits int32
+	// A new key id per run, so that a server which still caches the key set of
+	// an earlier run has to fetch it again.
+	kid string
+}
+
+func (idp *testIdp) handleJwks(w http.ResponseWriter, r *http.Request) {
+	atomic.AddInt32(&idp.hits, 1)
+	pub := idp.key.Public().(*rsa.PublicKey)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{
+		"kty": "RSA", "kid": idp.kid, "use": "sig", "alg": "RS256",
+		"n": b64url(pub.N.Bytes()), "e": b64url(big.NewInt(int64(pub.E)).Bytes()),
+	}}})
+}
+
+// token mints a signed ID token for the subject.
+func (idp *testIdp) token(sub string, tweak func(map[string]any)) string {
+	now := time.Now()
+	head, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": idp.kid, "typ": "JWT"})
+	body := map[string]any{"iss": oidcIssuer, "sub": sub, "aud": oidcAudience,
+		"exp": now.Add(time.Hour).Unix(), "iat": now.Unix(), "name": sub}
+	if tweak != nil {
+		tweak(body)
+	}
+	b, _ := json.Marshal(body)
+	signed := b64url(head) + "." + b64url(b)
+	digest := sha256.Sum256([]byte(signed))
+	sig, _ := rsa.SignPKCS1v15(crand.Reader, idp.key, crypto.SHA256, digest[:])
+	return signed + "." + b64url(sig)
+}
+
+func b64url(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+func runOidcCheck() {
+	pemBytes, err := os.ReadFile(*flagOIDCKey)
+	if err != nil {
+		log.Fatalf("cannot read the key: %v", err)
+	}
+	block, _ := pem.Decode(pemBytes)
+	if block == nil {
+		log.Fatal("not a PEM file")
+	}
+	idp := &testIdp{kid: fmt.Sprintf("wsload-%d", time.Now().UnixNano())}
+	if idp.key, err = x509.ParsePKCS1PrivateKey(block.Bytes); err != nil {
+		log.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/jwks.json", idp.handleJwks)
+	srv := &http.Server{Addr: ":8099", Handler: mux}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil {
+			fmt.Fprintln(os.Stderr, "wsload: test identity provider stopped:", err)
+		}
+	}()
+	defer srv.Close()
+	// Wait for the provider to accept connections.
+	for i := 0; i < 50; i++ {
+		conn, err := net.DialTimeout("tcp", "127.0.0.1:8099", 100*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	sub := fmt.Sprintf("wsload-%d", time.Now().UnixNano())
+	expectUid := ""
+	expect := func(stage string, ok bool, detail string) {
+		status := "ok  "
+		if !ok {
+			status = "FAIL"
+		}
+		fmt.Printf("%s %-50s %s\n", status, stage, detail)
+		if !ok {
+			os.Exit(1)
+		}
+	}
+	// 1. First login creates the account.
+	cl, err := dial(0, &counters{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	r, err := cl.call("acc", map[string]any{
+		"user": "new", "login": true, "scheme": "oidc", "secret": b64(idp.token(sub, nil)),
+		"desc": map[string]any{"public": map[string]any{"fn": sub}},
+	})
+	if err != nil {
+		log.Fatalf("account creation failed: %v", err)
+	}
+	uid, _ := r.params["user"].(string)
+	expectUid = uid
+	cl.close()
+	expect("first login creates the account", uid != "" && strings.HasPrefix(uid, "usr"), uid)
+
+	// 2. A fresh token for the same subject opens the same account.
+	cl, err = loginAcc("oidc", idp.token(sub, nil))
+	if err != nil {
+		log.Fatalf("second login failed: %v", err)
+	}
+	same := cl.uid == expectUid
+	cl.close()
+	expect("second login returns the same account", same, cl.uid)
+
+	// 3. Another subject gets another account.
+	c2, err := dial(0, &counters{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	r, err = c2.call("acc", map[string]any{
+		"user": "new", "login": true, "scheme": "oidc", "secret": b64(idp.token(sub+"-other", nil)),
+		"desc": map[string]any{"public": map[string]any{"fn": sub + "-other"}},
+	})
+	if err != nil {
+		log.Fatalf("third login failed: %v", err)
+	}
+	other, _ := r.params["user"].(string)
+	c2.close()
+	expect("another subject is another account", other != "" && other != expectUid, other)
+
+	// 4. Tokens that must be refused.
+	for name, tok := range map[string]string{
+		"expired":        idp.token(sub, func(b map[string]any) { b["exp"] = time.Now().Add(-time.Minute).Unix() }),
+		"wrong audience": idp.token(sub, func(b map[string]any) { b["aud"] = "someone-else" }),
+		"wrong issuer":   idp.token(sub, func(b map[string]any) { b["iss"] = "https://evil.example.com" }),
+		"tampered":       tamper(idp.token(sub, nil)),
+		"garbage":        "not.a.token",
+	} {
+		_, err := loginAcc("oidc", tok)
+		expect("refused: "+name, err != nil, "")
+	}
+
+	// 5. An unknown subject cannot just log in; it has to sign up first.
+	_, err = loginAcc("oidc", idp.token(sub+"-nobody", nil))
+	expect("unknown subject must sign up first", err != nil, "")
+
+	// 6. The key set was fetched for the new key id and then reused: the
+	// first token has an unknown kid (one forced fetch), all later ones are
+	// served from the cache.
+	expect("signing keys fetched once and cached", atomic.LoadInt32(&idp.hits) == 1,
+		fmt.Sprintf("%d fetches", idp.hits))
+	fmt.Println("all external login checks passed")
+}
+
+func tamper(tok string) string {
+	parts := strings.Split(tok, ".")
+	b, _ := json.Marshal(map[string]any{"iss": oidcIssuer, "sub": "somebody-else", "aud": oidcAudience,
+		"exp": time.Now().Add(time.Hour).Unix()})
+	return parts[0] + "." + b64url(b) + "." + parts[2]
+}
+
+// loginAcc is login() for schemes other than "basic".
+func loginAcc(scheme, secret string) (*client, error) {
+	cl, err := dial(0, &counters{})
+	if err != nil {
+		return nil, err
+	}
+	r, err := cl.call("login", map[string]any{"scheme": scheme, "secret": b64(secret)})
+	if err != nil {
+		cl.close()
+		return nil, err
+	}
+	cl.uid, _ = r.params["user"].(string)
+	return cl, nil
 }
