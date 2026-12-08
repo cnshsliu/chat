@@ -45,17 +45,49 @@ jobs:
       - name: Smoke test (real server)
         run: |
           set -e
+          # The database is created with the sample data and a root account in
+          # plaintext, the way a database written before encryption looks.
           # tinode-db creates the database itself; a pre-created one is refused.
-          /tmp/tinode-db -config=itango/tinode.ci.conf
-          cd server
-          /tmp/tinode -config=../itango/tinode.ci.conf -static_data=../itango/static > /tmp/tinode.log 2>&1 &
-          for i in $(seq 1 30); do nc -z localhost 6060 && break; sleep 1; done
-          cd ..
+          /tmp/tinode-db -config=itango/tinode.ci.conf -plaintext -data=tinode-db/data.json -add_root=legacy:12345678
+          start() {
+            (cd server && /tmp/tinode -config=../itango/tinode.ci.conf -static_data=../itango/static > /tmp/tinode.log 2>&1 &)
+            for i in $(seq 1 30); do nc -z localhost 6060 && break; sleep 1; done
+          }
+          stop() { pkill -f "tinode -config" || true; sleep 2; }
+          plaintext_rows() {
+            psql postgresql://postgres:postgres@localhost:5432/tinode -Atc "
+              SELECT (SELECT COUNT(*) FROM auth WHERE uname NOT LIKE 'enc1:%')
+                   + (SELECT COUNT(*) FROM credentials WHERE value NOT LIKE 'enc1:%')
+                   + (SELECT COUNT(*) FROM usertags WHERE tag ~ '^(email|tel):' AND tag NOT LIKE 'enc1:%')
+                   + (SELECT COUNT(*) FROM users WHERE public::text NOT LIKE '%itango.enc%')"
+          }
           KEY=AQEAAAABAAD_rAp4DJh05a1HAwFT3A6K
           openssl genrsa -out /tmp/idp.pem 2048
+
+          # 1. Encryption is on in the server; the old plaintext rows still work.
+          start
+          /tmp/wsload -apikey "$KEY" -check-login legacy:12345678
           /tmp/wsload -apikey "$KEY" -setup -count 20 -out /tmp/u.tsv
           /tmp/wsload -apikey "$KEY" -in /tmp/u.tsv -check-delivery
           /tmp/wsload -apikey "$KEY" -in /tmp/u.tsv -check-aux
           /tmp/wsload -apikey "$KEY" -check-oidc /tmp/idp.pem
           /tmp/wsload -apikey "$KEY" -in /tmp/u.tsv -n 50 -msgs 20 -interval 0 -ramp 2 -ack
+          stop
+          BEFORE=$(plaintext_rows)
+          echo "rows still in plaintext before the conversion: $BEFORE"
+
+          # 2. One-shot conversion with the server stopped.
+          /tmp/tinode-db -config=itango/tinode.ci.conf -encrypt_pii
+          AFTER=$(plaintext_rows)
+          echo "rows still in plaintext after the conversion: $AFTER"
+          test "$BEFORE" -gt 0
+          test "$AFTER" -eq 0
+          /tmp/tinode-db -config=itango/tinode.ci.conf -encrypt_pii | grep -E "written: 0 row"
+
+          # 3. The converted accounts log in again.
+          start
+          /tmp/wsload -apikey "$KEY" -check-login legacy:12345678
+          /tmp/wsload -apikey "$KEY" -in /tmp/u.tsv -check-delivery
+          /tmp/wsload -apikey "$KEY" -in /tmp/u.tsv -check-aux
+          stop
           cat /tmp/tinode.log | grep -E "^E|encryption|retention" || true

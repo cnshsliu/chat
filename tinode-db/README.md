@@ -27,7 +27,7 @@ Command line parameters:
  - `--reset`: delete the database then re-create it in a blank state; it has no effect if the database does not exist.
  - `--upgrade`: upgrade database from an earlier version retaining all the data; make sure to backup the DB before upgrading.
  - `--encrypt_pii`: with an `encryption` block in the config, seal the logins, credential values, personal tags and profiles that are still in plaintext or were sealed with a key that is no longer active. Stop the chat server first. See [docs/ITANGO-C5.md](../docs/ITANGO-C5.md).
- - `--no_init`: check that database exists but don't create it if missing.
+ - `--plaintext`: ignore the `encryption` block for this run, so that the sample data is loaded in plaintext. For testing `-encrypt-pii` on a database that looks like one written before encryption. - `--no_init`: check that database exists but don't create it if missing.
  - `--data=FILENAME`: fill `tinode` database with data from the provided file. See [data.json](data.json).
  - `--config=FILENAME`: load configuration from FILENAME. Example config is included as [tinode.conf](tinode.conf).
  - `--make_root=USER_ID`: promote an existing user to root user, `USER_ID` of the form `usrAbCDef123`.

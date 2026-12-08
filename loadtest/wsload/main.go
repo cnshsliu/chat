@@ -50,28 +50,29 @@ import (
 )
 
 var (
-	flagAPIKey   = flag.String("apikey", "", "API key (X-Tinode-APIKey), required")
-	flagWS       = flag.String("url", "ws://localhost:6060", "base WebSocket URL; the client endpoint is <url>/v0/channels")
-	flagHTTP     = flag.String("http", "http://localhost:6060", "base HTTP URL, used only to read expvar; empty to skip")
-	flagAck      = flag.Bool("ack", false, "send {note recv} after each received message, like a real client")
-	flagHistory  = flag.String("history", "", "attach to the 1:1 chat with the next user and report how many messages the server still has; argument: user index")
-	flagOIDCKey  = flag.String("check-oidc", "", "run a miniature OpenID Connect provider with this RSA key (PEM file) and check external login, then exit")
-	flagAuxCheck = flag.Bool("check-aux", false, "run the member-visible data check and exit")
-	flagDelivery = flag.Bool("check-delivery", false, "run the delete-on-receipt end-to-end check and exit")
-	flagSetup    = flag.Bool("setup", false, "create -count users and one group, write ids to -out, then exit")
-	flagIn       = flag.String("in", "users.tsv", "ids file written by -setup")
-	flagOut      = flag.String("out", "users.tsv", "ids file to write with -setup")
-	flagPrefix   = flag.String("prefix", "load", "user i logs in as <prefix><i> with password <prefix><i>123")
-	flagCount    = flag.Int("count", 0, "-setup: number of users to create")
-	flagConc     = flag.Int("concurrency", 20, "-setup: parallel connections used while creating users")
-	flagN        = flag.Int("n", 100, "number of concurrent sessions")
-	flagRamp     = flag.Int("ramp", 10, "ramp-up period in seconds")
-	flagMsgs     = flag.Int("msgs", 10, "messages published per session")
-	flagPause    = flag.Int("interval", 200, "max random pause between publishes, ms")
-	flagMode     = flag.String("mode", "p2p", "p2p | group | me")
-	flagHold     = flag.Int("hold", 0, "seconds to keep sessions connected after publishing")
-	flagTimeout  = flag.Int("timeout", 30, "per-request timeout in seconds")
-	flagDebug    = flag.Bool("debug", false, "print raw messages of the first two sessions to stderr")
+	flagAPIKey     = flag.String("apikey", "", "API key (X-Tinode-APIKey), required")
+	flagWS         = flag.String("url", "ws://localhost:6060", "base WebSocket URL; the client endpoint is <url>/v0/channels")
+	flagHTTP       = flag.String("http", "http://localhost:6060", "base HTTP URL, used only to read expvar; empty to skip")
+	flagAck        = flag.Bool("ack", false, "send {note recv} after each received message, like a real client")
+	flagHistory    = flag.String("history", "", "attach to the 1:1 chat with the next user and report how many messages the server still has; argument: user index")
+	flagCheckLogin = flag.String("check-login", "", "log in as \"<login>:<password>\" with the basic scheme and exit; non-zero if refused")
+	flagOIDCKey    = flag.String("check-oidc", "", "run a miniature OpenID Connect provider with this RSA key (PEM file) and check external login, then exit")
+	flagAuxCheck   = flag.Bool("check-aux", false, "run the member-visible data check and exit")
+	flagDelivery   = flag.Bool("check-delivery", false, "run the delete-on-receipt end-to-end check and exit")
+	flagSetup      = flag.Bool("setup", false, "create -count users and one group, write ids to -out, then exit")
+	flagIn         = flag.String("in", "users.tsv", "ids file written by -setup")
+	flagOut        = flag.String("out", "users.tsv", "ids file to write with -setup")
+	flagPrefix     = flag.String("prefix", "load", "user i logs in as <prefix><i> with password <prefix><i>123")
+	flagCount      = flag.Int("count", 0, "-setup: number of users to create")
+	flagConc       = flag.Int("concurrency", 20, "-setup: parallel connections used while creating users")
+	flagN          = flag.Int("n", 100, "number of concurrent sessions")
+	flagRamp       = flag.Int("ramp", 10, "ramp-up period in seconds")
+	flagMsgs       = flag.Int("msgs", 10, "messages published per session")
+	flagPause      = flag.Int("interval", 200, "max random pause between publishes, ms")
+	flagMode       = flag.String("mode", "p2p", "p2p | group | me")
+	flagHold       = flag.Int("hold", 0, "seconds to keep sessions connected after publishing")
+	flagTimeout    = flag.Int("timeout", 30, "per-request timeout in seconds")
+	flagDebug      = flag.Bool("debug", false, "print raw messages of the first two sessions to stderr")
 )
 
 // idsFile is split by tabs: "index<TAB>uid". The group is "group<TAB>topic".
@@ -752,6 +753,10 @@ func main() {
 		runOidcCheck()
 		return
 	}
+	if *flagCheckLogin != "" {
+		runLoginCheck(*flagCheckLogin)
+		return
+	}
 	if *flagAuxCheck {
 		users, _, err := loadIDs(*flagIn)
 		if err != nil {
@@ -1121,6 +1126,46 @@ func loginAcc(scheme, secret string) (*client, error) {
 	}
 	cl.uid, _ = r.params["user"].(string)
 	return cl, nil
+}
+
+// runLoginCheck logs one account in: the way to prove that an existing
+// account still works after its rows were sealed again.
+func runLoginCheck(userpass string) {
+	user, pass, ok := strings.Cut(userpass, ":")
+	if !ok || user == "" || pass == "" {
+		log.Fatalf("-check-login wants <login>:<password>, got %q", userpass)
+	}
+	cl, err := loginAcc("basic", user+":"+pass)
+	if err != nil {
+		fmt.Printf("FAIL login of '%s': %v\n", user, err)
+		os.Exit(1)
+	}
+	defer cl.close()
+	// The account's own profile must load: it is one of the sealed rows.
+	uid := cl.uid
+	// Attach to the account's own topic and read the description: the
+	// profile is one of the sealed rows.
+	if _, err = cl.call("sub", map[string]any{"topic": "me", "get": map[string]any{"what": "desc"}}); err != nil {
+		fmt.Printf("FAIL profile of '%s': %v\n", user, err)
+		os.Exit(1)
+	}
+	deadline := time.After(time.Duration(*flagTimeout) * time.Second)
+	for {
+		select {
+		case m := <-cl.in:
+			if g, ok := m["meta"].(map[string]any); ok {
+				if _, ok := g["desc"].(map[string]any); ok {
+					break
+				}
+			}
+			continue
+		case <-deadline:
+			fmt.Printf("FAIL profile of '%s': no description received\n", user)
+			os.Exit(1)
+		}
+		break
+	}
+	fmt.Printf("ok   login of '%s' (%s), profile loads\n", user, uid)
 }
 
 // runAuxCheck verifies the data a member publishes about themselves in a topic:

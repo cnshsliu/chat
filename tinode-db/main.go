@@ -200,6 +200,7 @@ func main() {
 	datafile := flag.String("data", "", "name of file with sample data to load")
 	encryptPii := flag.Bool("encrypt_pii", false, "seal existing logins, credentials, personal tags and profiles with the active key of the \"encryption\" block; stop the chat server first")
 	conffile := flag.String("config", "./tinode.conf", "config of the database connection")
+	plaintext := flag.Bool("plaintext", false, "ignore the \"encryption\" block for this run: the sample data is loaded in plaintext, to be sealed later with -encrypt-pii")
 
 	flag.Parse()
 
@@ -239,6 +240,9 @@ func main() {
 		}
 	}
 
+	if *plaintext {
+		config.Encryption = nil
+	}
 	if err := store.SetEncryptionConfig(config.Encryption); err != nil {
 		log.Fatal("Invalid encryption config:", err)
 	}
