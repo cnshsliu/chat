@@ -47,7 +47,7 @@ type adapter struct {
 }
 
 const (
-	adpVersion  = 117
+	adpVersion  = 118
 	adapterName = "postgres"
 
 	defaultMaxResults = 1024
@@ -371,7 +371,7 @@ func (a *adapter) CreateDb(reset bool) error {
 		`CREATE TABLE usertags(
 			id     SERIAL NOT NULL,
 			userid BIGINT NOT NULL,
-			tag    VARCHAR(96) NOT NULL,
+			tag    TEXT NOT NULL,
 			PRIMARY KEY(id),
 			FOREIGN KEY(userid) REFERENCES users(id)
 		);
@@ -401,7 +401,7 @@ func (a *adapter) CreateDb(reset bool) error {
 	if _, err = tx.Exec(ctx,
 		`CREATE TABLE auth(
 			id      SERIAL NOT NULL,
-			uname   VARCHAR(32) NOT NULL,
+			uname   TEXT NOT NULL,
 			userid  BIGINT NOT NULL,
 			scheme  VARCHAR(16) NOT NULL,
 			authlvl INT NOT NULL,
@@ -454,7 +454,7 @@ func (a *adapter) CreateDb(reset bool) error {
 		`CREATE TABLE topictags(
 			id    SERIAL NOT NULL,
 			topic VARCHAR(25) NOT NULL,
-			tag   VARCHAR(96) NOT NULL,
+			tag   TEXT NOT NULL,
 			PRIMARY KEY(id),
 			FOREIGN KEY(topic) REFERENCES topics(name)
 		);
@@ -535,8 +535,8 @@ func (a *adapter) CreateDb(reset bool) error {
 			updatedat TIMESTAMP(3) NOT NULL,
 			deletedat TIMESTAMP(3),
 			method    VARCHAR(16) NOT NULL,
-			value     VARCHAR(128) NOT NULL,
-			synthetic VARCHAR(192) NOT NULL,
+			value     TEXT NOT NULL,
+			synthetic TEXT NOT NULL,
 			userid    BIGINT NOT NULL,
 			resp      VARCHAR(255),
 			done      BOOLEAN NOT NULL DEFAULT FALSE,
@@ -712,6 +712,23 @@ func (a *adapter) UpgradeDb() error {
 		}
 	}
 
+	if a.version == 117 {
+		// Perform database upgrade from version 117 to version 118.
+
+		// Columns that hold personal data must fit a sealed value
+		// ("enc1:<key id>:<base64>", see server/store/encrypt_pii.go).
+		for _, col := range []string{"auth.uname", "credentials.value", "credentials.synthetic", "usertags.tag", "topictags.tag"} {
+			table, column, _ := strings.Cut(col, ".")
+			if _, err := a.db.Exec(ctx, "ALTER TABLE "+table+" ALTER COLUMN "+column+" TYPE TEXT"); err != nil {
+				return err
+			}
+		}
+
+		if err := bumpVersion(a, 118); err != nil {
+			return err
+		}
+	}
+
 	if a.version != adpVersion {
 		return errors.New("Failed to perform database upgrade to version " + strconv.Itoa(adpVersion) +
 			". DB is still at " + strconv.Itoa(a.version))
@@ -779,6 +796,14 @@ func (a *adapter) UserCreate(user *t.User) error {
 	}()
 
 	decoded_uid := store.DecodeUid(user.Uid())
+	public, err := store.ProtectPublic(user.Public)
+	if err != nil {
+		return err
+	}
+	tags, err := store.ProtectTags(store.FieldUserTag, user.Tags)
+	if err != nil {
+		return err
+	}
 	if _, err = tx.Exec(ctx,
 		"INSERT INTO users(id,createdat,updatedat,state,access,public,trusted,tags) VALUES($1,$2,$3,$4,$5,$6,$7,$8);",
 		decoded_uid,
@@ -786,14 +811,14 @@ func (a *adapter) UserCreate(user *t.User) error {
 		user.UpdatedAt,
 		user.State,
 		user.Access,
-		common.ToJSON(user.Public),
+		common.ToJSON(public),
 		common.ToJSON(user.Trusted),
-		user.Tags); err != nil {
+		tags); err != nil {
 		return err
 	}
 
 	// Save user's tags to a separate table to make user findable.
-	if err = addTags(ctx, tx, "usertags", "userid", decoded_uid, user.Tags, false); err != nil {
+	if err = addTags(ctx, tx, "usertags", "userid", decoded_uid, tags, false); err != nil {
 		return err
 	}
 
@@ -813,6 +838,10 @@ func (a *adapter) AuthAddRecord(uid t.Uid, scheme, unique string, authLvl auth.L
 		defer cancel()
 	}
 
+	unique, err := store.ProtectField(store.FieldAuthUname, unique)
+	if err != nil {
+		return err
+	}
 	if _, err := a.db.Exec(ctx, "INSERT INTO auth(uname,userid,scheme,authLvl,secret,expires) VALUES($1,$2,$3,$4,$5,$6)",
 		unique, store.DecodeUid(uid), scheme, authLvl, secret, exp); err != nil {
 		if isDupe(err) {
@@ -852,10 +881,14 @@ func (a *adapter) AuthDelAllRecords(user t.Uid) (int, error) {
 // Update user's authentication unique, secret, auth level.
 func (a *adapter) AuthUpdRecord(uid t.Uid, scheme, unique string, authLvl auth.Level,
 	secret []byte, expires time.Time) error {
+	var err error
 
 	parapg := []string{"authLvl=?"}
 	args := []any{authLvl}
 	if unique != "" {
+		if unique, err = store.ProtectField(store.FieldAuthUname, unique); err != nil {
+			return err
+		}
 		parapg = append(parapg, "uname=?")
 		args = append(args, unique)
 	}
@@ -910,6 +943,13 @@ func (a *adapter) AuthGetRecord(uid t.Uid, scheme string) (string, auth.Level, [
 		}
 		return "", 0, nil, expires, err
 	}
+	// A row written before a key was removed cannot be opened: the login is
+	// reported as not found.
+	if plain, err := store.RestoreField(store.FieldAuthUname, record.Uname); err != nil {
+		return "", 0, nil, expires, err
+	} else {
+		record.Uname = plain
+	}
 
 	if record.Expires != nil {
 		expires = *record.Expires
@@ -933,7 +973,9 @@ func (a *adapter) AuthGetUniqueRecord(unique string) (t.Uid, auth.Level, []byte,
 	if cancel != nil {
 		defer cancel()
 	}
-	if err := a.db.QueryRow(ctx, "SELECT userid,secret,expires,authlvl FROM auth WHERE uname=$1", unique).Scan(
+	// Rows sealed with a retired key and rows still in plaintext are found too.
+	unameForms := lookupForms(store.FieldAuthUname, unique)
+	if err := a.db.QueryRow(ctx, "SELECT userid,secret,expires,authlvl FROM auth WHERE uname IN (SELECT unnest($1::text[]))", unameForms).Scan(
 		&record.Userid, &record.Secret, &record.Expires, &record.Authlvl); err != nil {
 		if err == pgx.ErrNoRows {
 			// Nothing found - clear the error
@@ -972,7 +1014,12 @@ func (a *adapter) UserGet(uid t.Uid) (*t.User, error) {
 	err = row.Scan(&id, &user.CreatedAt, &user.UpdatedAt, &user.State, &user.StateAt, &user.Access, &user.LastSeen, &user.UserAgent, &user.Public, &user.Trusted, &user.Tags)
 	if err == nil {
 		user.SetUid(uid)
-		return &user, nil
+		if user.Public, err = store.RestorePublic(user.Public); err == nil {
+			user.Tags, err = store.RestoreTags(store.FieldUserTag, user.Tags)
+		}
+		if err == nil {
+			return &user, nil
+		}
 	}
 
 	return nil, err
@@ -1009,6 +1056,9 @@ func (a *adapter) UserGetAll(ids ...t.Uid) ([]t.User, error) {
 	}
 	if err == nil {
 		err = rows.Err()
+	}
+	if err == nil {
+		users, err = restoreUser(users)
 	}
 
 	return users, err
@@ -1215,10 +1265,15 @@ func (a *adapter) UserUpdate(uid t.Uid, update map[string]any) error {
 		}
 	}()
 
+	if update, err = sealUpdate(store.FieldUserTag, update); err != nil {
+		return err
+	}
 	cols, args := common.UpdateByMap(update)
 	decoded_uid := store.DecodeUid(uid)
 	args = append(args, decoded_uid)
-	sql, args := expandQuery("UPDATE users SET "+strings.Join(cols, ",")+" WHERE id=?", args...)
+	// No IN (?) here: rebinding directly keeps a multi-element tags slice
+	// one argument instead of expanding it into a list.
+	sql, args := sqlx.Rebind(sqlx.DOLLAR, "UPDATE users SET "+strings.Join(cols, ",")+" WHERE id=?"), args
 	_, err = tx.Exec(ctx, sql, args...)
 	if err != nil {
 		return err
@@ -1284,6 +1339,15 @@ func (a *adapter) UserUpdateTags(uid t.Uid, add, remove, reset []string) ([]stri
 
 	decoded_uid := store.DecodeUid(uid)
 
+	if add, err = store.ProtectTags(store.FieldUserTag, add); err != nil {
+		return nil, err
+	}
+	if reset, err = store.ProtectTags(store.FieldUserTag, reset); err != nil {
+		return nil, err
+	}
+	// Tags removed by name must match rows sealed with any key and plaintext rows.
+	remove = lookupList(store.FieldUserTag, remove)
+
 	if reset != nil {
 		// Delete all tags first if resetting.
 		_, err = tx.Exec(ctx, "DELETE FROM usertags WHERE userid=$1", decoded_uid)
@@ -1323,8 +1387,12 @@ func (a *adapter) UserUpdateTags(uid t.Uid, add, remove, reset []string) ([]stri
 	if err != nil {
 		return nil, err
 	}
+	plainTags, err := store.RestoreTags(store.FieldUserTag, allTags)
+	if err != nil {
+		return nil, err
+	}
 
-	return allTags, tx.Commit(ctx)
+	return plainTags, tx.Commit(ctx)
 }
 
 // UserGetByCred returns user ID for the given validated credential.
@@ -1334,7 +1402,11 @@ func (a *adapter) UserGetByCred(method, value string) (t.Uid, error) {
 		defer cancel()
 	}
 	var decoded_uid int64
-	err := a.db.QueryRow(ctx, "SELECT userid FROM credentials WHERE synthetic=$1", method+":"+value).Scan(&decoded_uid)
+	synthForms := make([]string, 0, 4)
+	for _, f := range lookupForms(store.FieldCredValue, value) {
+		synthForms = append(synthForms, method+":"+f)
+	}
+	err := a.db.QueryRow(ctx, "SELECT userid FROM credentials WHERE synthetic IN (SELECT unnest($1::text[]))", synthForms).Scan(&decoded_uid)
 	if err == nil {
 		return store.EncodeUid(decoded_uid), nil
 	}
@@ -1428,17 +1500,25 @@ func (a *adapter) UserGetUnvalidated(lastUpdatedBefore time.Time, limit int) ([]
 // *****************************
 
 func (a *adapter) topicCreate(ctx context.Context, tx pgx.Tx, topic *t.Topic) error {
-	_, err := tx.Exec(ctx, "INSERT INTO topics(createdat,updatedat,touchedat,state,name,usebt,owner,access,public,trusted,tags,aux) "+
+	public, err := store.ProtectPublic(topic.Public)
+	if err != nil {
+		return err
+	}
+	tags, err := store.ProtectTags(store.FieldTopicTag, topic.Tags)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, "INSERT INTO topics(createdat,updatedat,touchedat,state,name,usebt,owner,access,public,trusted,tags,aux) "+
 		"VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
 		topic.CreatedAt, topic.UpdatedAt, topic.TouchedAt, topic.State, topic.Id, topic.UseBt,
-		store.DecodeUid(t.ParseUid(topic.Owner)), topic.Access, common.ToJSON(topic.Public), common.ToJSON(topic.Trusted),
-		topic.Tags, common.ToJSON(topic.Aux))
+		store.DecodeUid(t.ParseUid(topic.Owner)), topic.Access, common.ToJSON(public), common.ToJSON(topic.Trusted),
+		tags, common.ToJSON(topic.Aux))
 	if err != nil {
 		return err
 	}
 
 	// Save topic's tags to a separate table to make topic findable.
-	return addTags(ctx, tx, "topictags", "topic", topic.Id, topic.Tags, false)
+	return addTags(ctx, tx, "topictags", "topic", topic.Id, tags, false)
 }
 
 // TopicCreate saves topic object to database.
@@ -1565,6 +1645,12 @@ func (a *adapter) TopicGet(topic string) (*t.Topic, error) {
 			// Nothing found - clear the error
 			err = nil
 		}
+		return nil, err
+	}
+	if tt.Public, err = store.RestorePublic(tt.Public); err != nil {
+		return nil, err
+	}
+	if tt.Tags, err = store.RestoreTags(store.FieldTopicTag, tt.Tags); err != nil {
 		return nil, err
 	}
 
@@ -1825,6 +1911,10 @@ func (a *adapter) TopicsForUser(uid t.Uid, keepDeleted bool, opts *t.QueryOpt) (
 		subs = append(subs, sub)
 	}
 
+	subs, err = restoreSubsPublic(subs)
+	if err != nil {
+		return nil, err
+	}
 	return common.SelectEarliestUpdatedSubs(subs, opts, a.maxResults), nil
 }
 
@@ -1950,6 +2040,9 @@ func (a *adapter) UsersForTopic(topic string, keepDeleted bool, opts *t.QueryOpt
 		}
 	}
 
+	if err == nil {
+		subs, err = restoreSubsPublic(subs)
+	}
 	return subs, err
 }
 
@@ -2129,8 +2222,12 @@ func (a *adapter) TopicUpdate(topic string, update map[string]any) error {
 	if t, u := update["TouchedAt"], update["UpdatedAt"]; t == nil && u != nil {
 		update["TouchedAt"] = u
 	}
+	if update, err = sealUpdate(store.FieldTopicTag, update); err != nil {
+		return err
+	}
 	cols, args := common.UpdateByMap(update)
-	q, args := expandQuery("UPDATE topics SET "+strings.Join(cols, ",")+" WHERE name=?", args, topic)
+	// See UserUpdate: the tags slice must stay one argument.
+	q, args := sqlx.Rebind(sqlx.DOLLAR, "UPDATE topics SET "+strings.Join(cols, ",")+" WHERE name=?"), append(args, topic)
 	_, err = tx.Exec(ctx, q, args...)
 	if err != nil {
 		return err
@@ -2458,13 +2555,21 @@ func (a *adapter) SubsDelForUser(user t.Uid, hard bool) error {
 
 // Find returns a list of users and group topics which match the given tags, such as "email:jdoe@example.com" or "tel:+18003287448".
 func (a *adapter) Find(caller, promoPrefix string, req [][]string, opt []string, activeOnly bool) ([]t.Subscription, error) {
+	// Every tag is looked up under all of its stored forms, in both tag
+	// tables; forms maps a form back to the plaintext reported to the caller.
 	index := make(map[string]struct{})
+	forms := make(map[string]string)
 	var args []any
 	constraint := ""
 	allReq := t.FlattenDoubleSlice(req)
 	for _, tag := range append(allReq, opt...) {
-		args = append(args, tag)
-		index[tag] = struct{}{}
+		for _, field := range []string{store.FieldUserTag, store.FieldTopicTag} {
+			for _, f := range lookupForms(field, tag) {
+				args = append(args, f)
+				index[f] = struct{}{}
+				forms[f] = tag
+			}
+		}
 	}
 	if len(args) == 0 {
 		// Nothing to search for.
@@ -2498,7 +2603,7 @@ func (a *adapter) Find(caller, promoPrefix string, req [][]string, opt []string,
 	having := ""
 	if len(allReq) > 0 {
 		var a []any
-		having, a = common.DisjunctionSql(req, "tg.tag")
+		having, a = common.DisjunctionSql(tagQueryForms(req), "tg.tag")
 		having = rebindWithStart(having, len(args)+1)
 		query += having
 		args = append(args, a...)
@@ -2565,12 +2670,19 @@ func (a *adapter) Find(caller, promoPrefix string, req [][]string, opt []string,
 		// Indicating that the mode is not set, not 'N'.
 		sub.ModeGiven = t.ModeUnset
 		sub.ModeWant = t.ModeUnset
-		sub.Private = common.FilterFoundTags(setTags, index)
+		found := common.FilterFoundTags(setTags, index)
+		for i := range found {
+			found[i] = forms[found[i]]
+		}
+		sub.Private = found
 		subs = append(subs, sub)
 	}
 
 	if err == nil {
 		err = rows.Err()
+	}
+	if err == nil {
+		subs, err = restoreSubsPublic(subs)
 	}
 
 	return subs, err
@@ -2581,14 +2693,14 @@ func (a *adapter) Find(caller, promoPrefix string, req [][]string, opt []string,
 func (a *adapter) FindOne(tag string) (string, error) {
 	var args []any
 	query := "SELECT t.name AS topic FROM topics AS t LEFT JOIN topictags AS tt ON t.name=tt.topic " +
-		"WHERE tt.tag=?"
-	args = append(args, tag)
+		"WHERE tt.tag IN (?)"
+	args = append(args, lookupForms(store.FieldTopicTag, tag))
 
 	query += " UNION ALL "
 
 	query += "SELECT CAST(u.id AS VARCHAR) AS topic FROM users AS u LEFT JOIN usertags AS ut ON ut.userid=u.id " +
-		"WHERE ut.tag=?"
-	args = append(args, tag)
+		"WHERE ut.tag IN (?)"
+	args = append(args, lookupForms(store.FieldUserTag, tag))
 
 	// LIMIT is applied to all resultant rows.
 	query += " LIMIT 1"
@@ -3193,12 +3305,19 @@ func (a *adapter) CredUpsert(cred *t.Credential) (bool, error) {
 
 	// Enforce uniqueness: if credential is confirmed, "method:value" must be unique.
 	// if credential is not yet confirmed, "userid:method:value" is unique.
-	synth := cred.Method + ":" + cred.Value
+	// The value is sealed once; the uniqueness key is composed from it, so it
+	// stays deterministic and never holds the plaintext.
+	value, err := store.ProtectField(store.FieldCredValue, cred.Value)
+	if err != nil {
+		return false, err
+	}
+	synth := cred.Method + ":" + value
+	synthForms := credSynthForms(cred.Method, "", cred.Value)
 
 	if !cred.Done {
 		// Check if this credential is already validated.
 		var done bool
-		err = tx.QueryRow(ctx, "SELECT done FROM credentials WHERE synthetic=$1", synth).Scan(&done)
+		err = tx.QueryRow(ctx, "SELECT done FROM credentials WHERE synthetic IN (SELECT unnest($1::text[]))", synthForms).Scan(&done)
 		if err == nil {
 			// Assign err to ensure closing of a transaction.
 			err = t.ErrDuplicate
@@ -3209,6 +3328,7 @@ func (a *adapter) CredUpsert(cred *t.Credential) (bool, error) {
 		}
 		// We are going to insert new record.
 		synth = cred.User + ":" + synth
+		synthForms = credSynthForms(cred.Method, cred.User, cred.Value)
 
 		// Adding new unvalidated credential. Deactivate all unvalidated records of this user and method.
 		_, err = tx.Exec(ctx, "UPDATE credentials SET deletedat=$1 WHERE userid=$2 AND method=$3 AND done=FALSE",
@@ -3217,8 +3337,8 @@ func (a *adapter) CredUpsert(cred *t.Credential) (bool, error) {
 			return false, err
 		}
 		// Assume that the record exists and try to update it: undelete, update timestamp and response value.
-		res, err := tx.Exec(ctx, "UPDATE credentials SET updatedat=$1,deletedat=NULL,resp=$2,done=FALSE WHERE synthetic=$3",
-			cred.UpdatedAt, cred.Resp, synth)
+		res, err := tx.Exec(ctx, "UPDATE credentials SET updatedat=$1,deletedat=NULL,resp=$2,done=FALSE WHERE synthetic IN (SELECT unnest($3::text[]))",
+			cred.UpdatedAt, cred.Resp, synthForms)
 		if err != nil {
 			return false, err
 		}
@@ -3228,7 +3348,7 @@ func (a *adapter) CredUpsert(cred *t.Credential) (bool, error) {
 		}
 	} else {
 		// Hard-deleting unconformed record if it exists.
-		_, err = tx.Exec(ctx, "DELETE FROM credentials WHERE synthetic=$1", cred.User+":"+synth)
+		_, err = tx.Exec(ctx, "DELETE FROM credentials WHERE synthetic IN (SELECT unnest($1::text[]))", credSynthForms(cred.Method, cred.User, cred.Value))
 		if err != nil {
 			return false, err
 		}
@@ -3236,7 +3356,7 @@ func (a *adapter) CredUpsert(cred *t.Credential) (bool, error) {
 
 	_, err = tx.Exec(ctx, "INSERT INTO credentials(createdat,updatedat,method,value,synthetic,userid,resp,done) "+
 		"VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
-		cred.CreatedAt, cred.UpdatedAt, cred.Method, cred.Value, synth, userId, cred.Resp, cred.Done)
+		cred.CreatedAt, cred.UpdatedAt, cred.Method, value, synth, userId, cred.Resp, cred.Done)
 	if err != nil {
 		if isDupe(err) {
 			return true, t.ErrDuplicate
@@ -3259,19 +3379,20 @@ func credDel(ctx context.Context, tx pgx.Tx, uid t.Uid, method, value string) er
 	if method != "" {
 		constraints += " AND method=?"
 		args = append(args, method)
-
-		if value != "" {
-			constraints += " AND value=?"
-			args = append(args, value)
-		}
 	}
-	where, _ := expandQuery(constraints, args...)
+	where, whereArgs := expandQuery(constraints, args...)
+
+	// A value is matched in every stored form: sealed with each key of the
+	// ring, and plaintext in rows written before encryption was enabled.
+	forms := []string{""}
+	if value != "" {
+		forms = lookupForms(store.FieldCredValue, value)
+	}
 
 	var err error
-	var res pgconn.CommandTag
 	if method == "" {
 		// Case 1
-		res, err = tx.Exec(ctx, "DELETE FROM credentials"+where, args...)
+		res, err := tx.Exec(ctx, "DELETE FROM credentials"+where, whereArgs...)
 		if err == nil {
 			if count := res.RowsAffected(); count == 0 {
 				err = t.ErrNotFound
@@ -3281,24 +3402,26 @@ func credDel(ctx context.Context, tx pgx.Tx, uid t.Uid, method, value string) er
 	}
 
 	// Case 2.1
-	res, err = tx.Exec(ctx, "DELETE FROM credentials"+where+" AND (done=TRUE OR retries=0)", args...)
-	if err != nil {
-		return err
-	}
-	if count := res.RowsAffected(); count > 0 {
-		return nil
-	}
-
-	// Case 2.2
-	query, args := expandQuery("UPDATE credentials SET deletedat=?"+constraints, t.TimeNow(), args)
-	res, err = tx.Exec(ctx, query, args...)
-	if err == nil {
-		if count := res.RowsAffected(); count >= 0 {
-			err = t.ErrNotFound
+	for _, form := range forms {
+		query, qargs := expandQuery(constraints+" AND value=?", args, form)
+		res, err := tx.Exec(ctx, "DELETE FROM credentials"+query+" AND (done=TRUE OR retries=0)", qargs...)
+		if err != nil {
+			return err
+		}
+		if count := res.RowsAffected(); count > 0 {
+			return nil
 		}
 	}
 
-	return err
+	// Case 2.2
+	for _, form := range forms {
+		query, qargs := expandQuery("UPDATE credentials SET deletedat=?"+constraints+" AND value=?", append([]any{t.TimeNow()}, args...), form)
+		if _, err = tx.Exec(ctx, query, qargs...); err != nil {
+			return err
+		}
+	}
+
+	return t.ErrNotFound
 }
 
 // CredDel deletes either credentials of the given user. If method is blank all
@@ -3378,6 +3501,9 @@ func (a *adapter) CredGetActive(uid t.Uid, method string) (*t.Credential, error)
 		}
 		return nil, err
 	}
+	if cred.Value, err = store.RestoreField(store.FieldCredValue, cred.Value); err != nil {
+		return nil, err
+	}
 	cred.User = uid.String()
 
 	return &cred, nil
@@ -3414,6 +3540,12 @@ func (a *adapter) CredGetAll(uid t.Uid, method string, validatedOnly bool) ([]t.
 		}
 
 		credentials = append(credentials, cred)
+	}
+
+	for i := range credentials {
+		if credentials[i].Value, err = store.RestoreField(store.FieldCredValue, credentials[i].Value); err != nil {
+			return nil, err
+		}
 	}
 
 	user := uid.String()
