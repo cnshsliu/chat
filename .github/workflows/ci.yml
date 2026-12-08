@@ -82,7 +82,7 @@ jobs:
           echo "rows still in plaintext after the conversion: $AFTER"
           test "$BEFORE" -gt 0
           test "$AFTER" -eq 0
-          /tmp/tinode-db -config=itango/tinode.ci.conf -encrypt_pii | grep -E "written: 0 row"
+          /tmp/tinode-db -config=itango/tinode.ci.conf -encrypt_pii 2>&1 | grep -E "written: 0 row"
 
           # 3. The converted accounts log in again.
           start
