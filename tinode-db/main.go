@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/tinode/chat/server/auth"
-	backend "github.com/tinode/chat/server/db/postgres"
+	_ "github.com/tinode/chat/server/db/postgres"
 	"github.com/tinode/chat/server/store"
 	"github.com/tinode/chat/server/store/types"
 	jcr "github.com/tinode/jsonco"
@@ -317,7 +317,7 @@ func main() {
 		if *reset || created {
 			log.Fatalln("-encrypt_pii is for an existing database: a database just created or reset has nothing to seal.")
 		}
-		counts, err := backend.ReencryptPii(log.Printf)
+		counts, err := reencryptPii(log.Printf)
 		if err != nil {
 			log.Fatalln("Failed to re-encrypt personal data:", err)
 		}
