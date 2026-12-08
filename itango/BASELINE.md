@@ -132,6 +132,48 @@ rows written afterwards are envelopes with no plaintext inside; the 100
 plaintext rows of an old chat are still returned with their text; after
 rotating the active key old rows still open and new rows carry the new key id.
 
+### Encryption at rest of personal data (branch `itango/pii-encryption`)
+
+`server/store/encrypt_pii.go` and `server/db/postgres/pii.go`. Design note:
+[docs/ITANGO-C5.md](../docs/ITANGO-C5.md). With the same `encryption` block
+as message content:
+
+- **Sealed**: `auth.uname`, `credentials.value` (and `synthetic`, composed
+  from it), the tags in a personal namespace (`alias`, `basic`, `email`,
+  `tel`; configurable with `tag_namespaces`) in `usertags`/`topictags` and in
+  the `users.tags`/`topics.tags` arrays, and the profiles `users.public` /
+  `topics.public` (message envelope).
+- **Deterministic**: equal values must still match, so the nonce of a login,
+  credential or tag is derived from the column key and the value; each column
+  has its own key and is bound as associated data. Stored as
+  `enc1:<key id>:<base64url>`. Not sealed: `trusted`, subscription data,
+  other tags, message `head` and metadata.
+- **Where**: in the PostgreSQL adapter, where these values meet SQL. With no
+  block every helper returns its argument (upstream behaviour).
+- **Legacy rows**: plaintext rows are read as they are, found by lookups
+  (every stored form is tried) and sealed the next time the row is written.
+  `tinode-db -config=… -encrypt-pii` converts them all at once (server
+  stopped; one transaction per table; run it right after enabling encryption,
+  before users change tags).
+- **Rotation**: add the new key, make it active, keep the old one, run
+  `-encrypt-pii`, then remove the old one. A key removed too early makes its
+  rows unreadable (login not found, profile fails, search finds nothing).
+- **Schema 118**: the five columns are `TEXT` now (`tinode-db -upgrade`).
+- **Limits**: personal tags cannot be prefix-matched; with encryption
+  switched off after it was on, sealed logins do not work until the key ring
+  is back. Details in the design note.
+
+Tests: `server/store/encrypt_pii_test.go`,
+`server/db/postgres/tests/zz_pii_test.go` (store layer, encryption off and
+on; legacy rows; rotation; upgrade 117 → 118).
+
+End to end against the development database: upgraded 117 → 118; with the
+2000 load accounts still in plaintext, delivery, member-aux and external
+login checks pass and the old accounts log in; a new account is stored as
+`enc1:dev1:…`; after the server is stopped, `-encrypt-pii` rewrites 6041 rows
+(auth 2015, usertags 2000, users 2015, topics 11) and a second run rewrites
+none; with the server back, every check and every login passes again.
+
 ### Product items (branch `itango/product-d`)
 
 **External login: `oidc` authentication scheme** (`server/auth/oidc`).

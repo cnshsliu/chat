@@ -13,9 +13,29 @@ mentioned behaves as documented in [API.md](API.md).
 | Message storage | A member offline for more than `inactive_after` (30 days) no longer holds messages back. | |
 | Acknowledgements | `{note recv}` and `{note read}` for a topic that is not loaded are persisted instead of dropped; a session does not need to be attached to send `{note read}`. | |
 | Encryption | Message content is sealed with AES-256-GCM before it is stored. | `encryption` (off by default) or `TINODE_MASTER_KEY` |
+| Encryption | The same block also seals logins, credential values, personal tags and profiles. Existing rows are converted once with `tinode-db -encrypt-pii` (server stopped). | `encryption.tag_namespaces` |
 | Push | Push notifications carry no message text unless `push_include_content` is true. | |
 | Channels | Creating or reading channels is refused unless `enable_channels` is true. | |
 | Login | New authentication scheme `oidc`: log in with an ID token of an external OpenID Connect provider. | `auth_config.oidc` |
+
+### Personal data at rest
+
+With `encryption` configured, `auth.uname`, `credentials.value`, the tags
+whose namespace is in `tag_namespaces` (default `alias`, `basic`, `email`,
+`tel`) and `users.public` / `topics.public` are sealed as well as message
+content. Logins, credential values and tags use a deterministic construction
+so that lookups and unique indexes keep working; each stored value is
+`enc1:<key id>:…`. Rows written before are read as they are and sealed the
+next time they are written, or all at once:
+
+```
+tinode-db -config=tinode.conf -upgrade         # once: schema 118 widens the columns
+# stop the chat server
+tinode-db -config=tinode.conf -encrypt-pii
+```
+
+Key rotation is the same as for messages, plus `-encrypt-pii` before the old
+key is removed. Design, call paths and limits: [ITANGO-C5.md](ITANGO-C5.md).
 
 ## Protocol additions
 
