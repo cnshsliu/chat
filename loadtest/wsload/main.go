@@ -996,8 +996,13 @@ func runOidcCheck() {
 		log.Fatal("not a PEM file")
 	}
 	idp := &testIdp{kid: fmt.Sprintf("wsload-%d", time.Now().UnixNano())}
+	// "openssl genrsa" writes PKCS#1 up to OpenSSL 1.x and PKCS#8 from 3.0 on.
 	if idp.key, err = x509.ParsePKCS1PrivateKey(block.Bytes); err != nil {
-		log.Fatal(err)
+		var key any
+		if key, err = x509.ParsePKCS8PrivateKey(block.Bytes); err != nil {
+			log.Fatal(err)
+		}
+		idp.key = key.(*rsa.PrivateKey)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/jwks.json", idp.handleJwks)
