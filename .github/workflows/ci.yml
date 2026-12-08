@@ -45,7 +45,7 @@ jobs:
       - name: Smoke test (real server)
         run: |
           set -e
-          psql postgresql://postgres:postgres@localhost:5432/postgres -c "CREATE DATABASE tinode"
+          # tinode-db creates the database itself; a pre-created one is refused.
           /tmp/tinode-db -config=itango/tinode.ci.conf
           cd server
           /tmp/tinode -config=../itango/tinode.ci.conf -static_data=../itango/static > /tmp/tinode.log 2>&1 &
