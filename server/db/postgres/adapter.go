@@ -3936,5 +3936,6 @@ func GetTestAdapter() *adapter {
 }
 
 func init() {
-	store.RegisterAdapter(&adapter{})
+	registered = &adapter{}
+	store.RegisterAdapter(registered)
 }

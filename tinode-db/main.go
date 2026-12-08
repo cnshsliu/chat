@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/tinode/chat/server/auth"
-	_ "github.com/tinode/chat/server/db/postgres"
+	backend "github.com/tinode/chat/server/db/postgres"
 	"github.com/tinode/chat/server/store"
 	"github.com/tinode/chat/server/store/types"
 	jcr "github.com/tinode/jsonco"
@@ -198,6 +198,7 @@ func main() {
 	addRoot := flag.String("add_root", "", "create ROOT user, auth scheme 'basic'")
 	makeRoot := flag.String("make_root", "", "promote ordinary user to ROOT, auth scheme 'basic'")
 	datafile := flag.String("data", "", "name of file with sample data to load")
+	encryptPii := flag.Bool("encrypt_pii", false, "seal existing logins, credentials, personal tags and profiles with the active key of the \"encryption\" block; stop the chat server first")
 	conffile := flag.String("config", "./tinode.conf", "config of the database connection")
 
 	flag.Parse()
@@ -308,6 +309,23 @@ func main() {
 		genDb(&data, config.P2PDeleteEnabled)
 	} else if len(data.Users) > 0 {
 		log.Println("Sample data ignored.")
+	}
+
+	// Seal the personal data written before encryption was enabled, or with a
+	// key that is no longer active. One transaction per table.
+	if *encryptPii {
+		if *reset || created {
+			log.Fatalln("-encrypt_pii is for an existing database: a database just created or reset has nothing to seal.")
+		}
+		counts, err := backend.ReencryptPii(log.Printf)
+		if err != nil {
+			log.Fatalln("Failed to re-encrypt personal data:", err)
+		}
+		total := 0
+		for _, n := range counts {
+			total += n
+		}
+		log.Printf("Personal data sealed with the active key: %d row(s) written.", total)
 	}
 
 	// Promote existing user account to root
