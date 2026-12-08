@@ -10,24 +10,30 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/tinode/chat/server/logs"
 )
 
-// Encryption at rest for message content.
+// Encryption at rest for message content and personal data.
 //
 // Messages are sealed with AES-256-GCM before they reach the database and
 // opened after they leave it, so that a database dump holds no plaintext.
 // The plaintext is the JSON encoding of the content, exactly what the adapters
-// would have stored. Everything else (sender, time, seq, the message head with
-// its mime/webrtc/replace keys, subscriptions, credentials) stays as it is.
+// would have stored. The same envelope seals the profile blobs (users.public,
+// topics.public). Logins, credential values and the tags derived from them
+// must stay searchable, so they use a deterministic construction instead
+// (encrypt_pii.go). Everything else (sender, time, seq, the message head with
+// its mime/webrtc/replace keys, subscriptions, timestamps) stays as it is.
 //
-// Keys form a ring identified by a key id ("kid"): every message is sealed
+// Keys form a ring identified by a key id ("kid"): every value is sealed
 // with the active key and carries its kid; any key still in the ring opens
 // old rows. Rotating the master key means adding a new key, making it active
-// and keeping the old one until every row sealed with it is gone. Removing a
-// key makes the rows sealed with it unreadable (restoreContent fails).
+// and keeping the old one until every row sealed with it is gone (for the
+// deterministic fields, until tinode-db -encrypt-pii has sealed them again).
+// Removing a key makes the rows sealed with it unreadable (restoreContent and
+// restoreField fail).
 
 // envelopeMark identifies an encrypted content in the database.
 const envelopeMark = "itango.enc"
@@ -36,21 +42,30 @@ const envelopeMark = "itango.enc"
 // keep secrets out of the config file. Keys in the config take precedence.
 const envKeyVar = "TINODE_MASTER_KEY"
 
-// msgCipher seals and opens message content; nil means encryption is off.
+// msgCipher seals and opens stored data; nil means encryption is off.
 var msgCipher *contentCipher
 
 type contentCipher struct {
 	active string
 	keys   map[string][]byte
+	// Key ids, the active one first and the rest sorted: the order in which
+	// lookups try the keys.
+	order []string
+	// Tag namespaces whose values are sealed.
+	piiTags map[string]bool
 }
 
 type encryptionConfig struct {
 	ActiveKey string            `json:"active_key"`
 	Keys      map[string]string `json:"keys"`
+	// Tag namespaces whose values are personal data; default alias, basic,
+	// email and tel.
+	TagNamespaces []string `json:"tag_namespaces"`
 }
 
 // SetEncryptionConfig configures encryption at rest from the "encryption"
-// config block: {"active_key": "k1", "keys": {"k1": "<base64 32 bytes>"}}.
+// config block: {"active_key": "k1", "keys": {"k1": "<base64 32 bytes>"},
+// "tag_namespaces": ["email", "tel"]}.
 //
 // An absent block disables encryption, unless TINODE_MASTER_KEY is set in the
 // environment. On an invalid block the previous state is kept and an error is
@@ -66,12 +81,21 @@ func SetEncryptionConfig(jsonconf json.RawMessage) error {
 		return nil
 	}
 	if c == nil {
-		logs.Warn.Println("Encryption at rest of message content is DISABLED")
+		logs.Warn.Println("Encryption at rest of message content and personal data is DISABLED")
 	} else {
-		logs.Info.Printf("Encryption at rest of message content enabled, active key '%s', %d key(s) in the ring",
-			c.active, len(c.keys))
+		logs.Info.Printf("Encryption at rest of message content and personal data enabled, active key '%s', %d key(s) in the ring, sealed tag namespaces %v",
+			c.active, len(c.keys), c.tagNamespaces())
 	}
 	return nil
+}
+
+func (c *contentCipher) tagNamespaces() []string {
+	ns := make([]string, 0, len(c.piiTags))
+	for n := range c.piiTags {
+		ns = append(ns, n)
+	}
+	sort.Strings(ns)
+	return ns
 }
 
 func parseEncryptionConfig(jsonconf json.RawMessage) (*contentCipher, error) {
@@ -81,7 +105,7 @@ func parseEncryptionConfig(jsonconf json.RawMessage) (*contentCipher, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", envKeyVar, err)
 			}
-			return &contentCipher{active: "env", keys: map[string][]byte{"env": key}}, nil
+			return newContentCipher("env", map[string][]byte{"env": key}, DefaultPiiTagNamespaces)
 		}
 		return nil, nil
 	}
@@ -98,8 +122,8 @@ func parseEncryptionConfig(jsonconf json.RawMessage) (*contentCipher, error) {
 	}
 	keys := make(map[string][]byte, len(config.Keys))
 	for kid, b64 := range config.Keys {
-		if kid == "" {
-			return nil, errors.New("encryption: empty key id")
+		if !validKeyId(kid) {
+			return nil, fmt.Errorf("encryption: invalid key id '%s': use up to 64 letters, digits, '_', '-' or '.', starting with a letter or digit", kid)
 		}
 		key, err := decodeKey(b64)
 		if err != nil {
@@ -110,7 +134,66 @@ func parseEncryptionConfig(jsonconf json.RawMessage) (*contentCipher, error) {
 	if _, ok := keys[config.ActiveKey]; !ok {
 		return nil, fmt.Errorf("encryption: active_key '%s' is not in keys", config.ActiveKey)
 	}
-	return &contentCipher{active: config.ActiveKey, keys: keys}, nil
+	var tags []string
+	if config.TagNamespaces == nil {
+		tags = DefaultPiiTagNamespaces
+	} else {
+		tags = config.TagNamespaces
+	}
+	return newContentCipher(config.ActiveKey, keys, tags)
+}
+
+// newContentCipher builds the key ring: the key ids in lookup order and the
+// set of sealed tag namespaces.
+func newContentCipher(active string, keys map[string][]byte, tagNamespaces []string) (*contentCipher, error) {
+	c := &contentCipher{active: active, keys: keys, piiTags: make(map[string]bool, len(tagNamespaces))}
+	for kid := range keys {
+		if kid != active {
+			c.order = append(c.order, kid)
+		}
+	}
+	sort.Strings(c.order)
+	c.order = append([]string{active}, c.order...)
+	for _, ns := range tagNamespaces {
+		if !validTagNamespace(ns) {
+			return nil, fmt.Errorf("encryption: invalid tag namespace '%s': use 2 to 16 letters, digits or '_', starting with a letter", ns)
+		}
+		c.piiTags[ns] = true
+	}
+	return c, nil
+}
+
+// validKeyId accepts ids that can be written between the colons of the stored
+// form enc1:<kid>:<blob>.
+func validKeyId(kid string) bool {
+	if len(kid) == 0 || len(kid) > 64 {
+		return false
+	}
+	for i, r := range kid {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case (r == '_' || r == '-' || r == '.') && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validTagNamespace matches a tag prefix as the server validates it: a letter
+// then up to 15 letters, digits or underscores, no colon.
+func validTagNamespace(ns string) bool {
+	if len(ns) < 2 || len(ns) > 16 {
+		return false
+	}
+	for i, r := range ns {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9' && i > 0, r == '_' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func decodeKey(b64 string) ([]byte, error) {
