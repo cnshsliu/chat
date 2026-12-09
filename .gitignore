@@ -1,6 +1,7 @@
 # Compiled server binaries.
 /server/server
 /server/tinode-db
+/server/tinode
 
 # Uploaded files of the development server (media handler).
 /server/uploads/
