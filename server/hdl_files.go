@@ -186,7 +186,8 @@ func largeFileReceiveHTTP(wrt http.ResponseWriter, req *http.Request) {
 
 	// Preflight request: process before any security checks.
 	if req.Method == http.MethodOptions {
-		headers, statusCode, err := mh.Headers(req.Method, req.URL, req.Header, true)
+		// An upload is answered, not served: the preflight must allow POST and PUT.
+		headers, statusCode, err := mh.Headers(req.Method, req.URL, req.Header, false)
 		if err != nil {
 			writeHttpResponse(decodeStoreError(err, "", now, nil), err)
 			return

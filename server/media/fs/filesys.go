@@ -104,10 +104,13 @@ func (fh *fshandler) Headers(method string, url *url.URL, headers http.Header, s
 		}, 0, nil
 	}
 
-	if method != http.MethodOptions {
-		// Not an OPTIONS request. No special handling for all other requests.
+	if method == http.MethodOptions && headers.Get("Access-Control-Request-Method") == "" {
+		// An OPTIONS request that is not a CORS preflight.
 		return nil, 0, nil
 	}
+	// A preflight, or the request itself: the latter needs
+	// Access-Control-Allow-Origin too, or the browser refuses the response of a
+	// cross-origin upload or download.
 	header, status := media.CORSHandler(method, headers, fh.corsOrigins, serve)
 	return header, status, nil
 }
