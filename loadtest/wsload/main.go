@@ -55,6 +55,7 @@ var (
 	flagHTTP       = flag.String("http", "http://localhost:6060", "base HTTP URL, used only to read expvar; empty to skip")
 	flagAck        = flag.Bool("ack", false, "send {note recv} after each received message, like a real client")
 	flagHistory    = flag.String("history", "", "attach to the 1:1 chat with the next user and report how many messages the server still has; argument: user index")
+	flagCheckPush  = flag.Int("check-push", -1, "log in as this user index and publish one message to the next user, who is offline: the server must push it; check with fakefcm -expect")
 	flagCheckLogin = flag.String("check-login", "", "log in as \"<login>:<password>\" with the basic scheme and exit; non-zero if refused")
 	flagOIDCKey    = flag.String("check-oidc", "", "run a miniature OpenID Connect provider with this RSA key (PEM file) and check external login, then exit")
 	flagAuxCheck   = flag.Bool("check-aux", false, "run the member-visible data check and exit")
@@ -757,6 +758,10 @@ func main() {
 		runLoginCheck(*flagCheckLogin)
 		return
 	}
+	if *flagCheckPush >= 0 {
+		runPushCheck(*flagCheckPush)
+		return
+	}
 	if *flagAuxCheck {
 		users, _, err := loadIDs(*flagIn)
 		if err != nil {
@@ -1126,6 +1131,53 @@ func loginAcc(scheme, secret string) (*client, error) {
 	}
 	cl.uid, _ = r.params["user"].(string)
 	return cl, nil
+}
+
+// runPushCheck publishes one message to a user who is offline. A login of
+// wsload registers the device "wsload-<index>", so the recipient is logged in
+// once and disconnected: it now has a device and no session, and the server
+// must push the message to FCM; fakefcm -expect looks for it.
+func runPushCheck(i int) {
+	users, _, err := loadIDs(*flagIn)
+	if err != nil {
+		log.Fatalf("cannot read ids file: %v (run with -setup first)", err)
+	}
+	if i+1 >= len(users) || users[i+1] == "" {
+		log.Fatalf("no user with index %d in the ids file", i+1)
+	}
+	c := &counters{}
+	// The recipient gets its device, then goes offline.
+	v := fmt.Sprintf("%s%d", *flagPrefix, i+1)
+	rc, err := login(i+1, v, v+"123", c)
+	if err != nil {
+		log.Fatalf("login as %s: %v", v, err)
+	}
+	rc.close()
+	// A moment, so that the server has retired the recipient's session.
+	time.Sleep(time.Second)
+
+	u := fmt.Sprintf("%s%d", *flagPrefix, i)
+	cl, err := login(i, u, u+"123", c)
+	if err != nil {
+		log.Fatalf("login as %s: %v", u, err)
+	}
+	defer cl.close()
+	if _, err = cl.call("sub", map[string]any{"topic": "me", "get": map[string]any{"what": "sub desc"}}); err != nil {
+		log.Fatalf("sub me: %v", err)
+	}
+	if _, err = cl.call("sub", map[string]any{"topic": users[i+1]}); err != nil {
+		log.Fatalf("attach: %v", err)
+	}
+	cl.pending = nil
+	marker := fmt.Sprintf("[wsload push %d]", i)
+	if _, err = cl.call("pub", map[string]any{"topic": users[i+1], "content": "msg " + marker}); err != nil {
+		log.Fatalf("pub: %v", err)
+	}
+	// The echo proves the server has routed the message, and with it the push.
+	if _, err = waitData(cl, marker); err != nil {
+		log.Fatalf("echo: %v", err)
+	}
+	fmt.Printf("ok   message to offline user %d (%s) published; expect a push to device wsload-%d\n", i+1, users[i+1], i+1)
 }
 
 // runLoginCheck logs one account in: the way to prove that an existing

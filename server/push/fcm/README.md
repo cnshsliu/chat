@@ -23,3 +23,7 @@ This adapter requires you to obtain your own credentials from Goole Firebase. If
 See more info at https://github.com/tinode/tindroid/#push_notifications
 2. If you are using an iOS client, add `GoogleService-Info.plist` to [Tinodios](/tinode/ios/) by following instructions at https://firebase.google.com/docs/cloud-messaging/ios/client) and recompile the client. You may optionally submit the app to Apple AppStore.
 See more info at https://github.com/tinode/ios/#push_notifications
+
+### Testing without Google
+
+`"endpoint"` replaces the base URL of the FCM v1 API and the credentials' `token_uri` replaces Google's token server, so a stand-in can receive the pushes: [`loadtest/fakefcm`](../../../loadtest/fakefcm) issues a token, records every push and answers `UNREGISTERED` for device tokens that start with `unregistered-`. CI runs the server this way to check that a message to an offline user is pushed. Leave `endpoint` empty in production.

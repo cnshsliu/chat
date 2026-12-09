@@ -59,6 +59,10 @@ type configType struct {
 	Android         *common.Config  `json:"android,omitempty"`
 	Apns            *common.Config  `json:"apns,omitempty"`
 	Webpush         *common.Config  `json:"webpush,omitempty"`
+
+	// Endpoint overrides the base URL of the FCM v1 API. Leave it empty for
+	// Google's; a test stands in for FCM with it, a proxy may too.
+	Endpoint string `json:"endpoint,omitempty"`
 }
 
 // Init initializes the push handler
@@ -104,7 +108,11 @@ func (Handler) Init(jsonconf json.RawMessage) (bool, error) {
 		return false, err
 	}
 
-	handler.v1, err = fcmv1.NewService(ctx, option.WithCredentials(credentials), option.WithScopes(fcmv1.FirebaseMessagingScope))
+	opts := []option.ClientOption{option.WithCredentials(credentials), option.WithScopes(fcmv1.FirebaseMessagingScope)}
+	if config.Endpoint != "" {
+		opts = append(opts, option.WithEndpoint(config.Endpoint))
+	}
+	handler.v1, err = fcmv1.NewService(ctx, opts...)
 	if err != nil {
 		return false, err
 	}

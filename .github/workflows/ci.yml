@@ -35,9 +35,10 @@ jobs:
           go build -tags postgres -o /tmp/tinode ./server
           go build -tags postgres -o /tmp/tinode-db ./tinode-db
           go build -o /tmp/wsload ./loadtest/wsload
+          go build -o /tmp/fakefcm ./loadtest/fakefcm
           go build ./...
       - name: Vet
-        run: go vet ./server/ ./server/auth/... ./server/store/... ./server/drafty/ ./server/media/... ./tinode-db/ ./loadtest/wsload/
+        run: go vet ./server/ ./server/auth/... ./server/store/... ./server/drafty/ ./server/media/... ./tinode-db/ ./loadtest/wsload/ ./loadtest/fakefcm/
       - name: Unit tests (result)
         run: go test ./server/ ./server/auth/... ./server/store/... ./server/drafty/ ./server/media/... ./server/ringhash/ -count=1
       - name: Database tests
@@ -63,6 +64,12 @@ jobs:
           }
           KEY=AQEAAAABAAD_rAp4DJh05a1HAwFT3A6K
           openssl genrsa -out /tmp/idp.pem 2048
+          # The server pushes through a stand-in for FCM (see "push" in
+          # itango/tinode.ci.conf): it issues the OAuth token and records the pushes.
+          openssl genrsa -out /tmp/fcm-key.pem 2048
+          jq -n --rawfile pk /tmp/fcm-key.pem '{type:"service_account",project_id:"ci-fake",private_key_id:"0",private_key:$pk,client_email:"fcm@ci-fake.iam.gserviceaccount.com",client_id:"1",token_uri:"http://127.0.0.1:8099/token"}' > /tmp/fcm-credentials.json
+          /tmp/fakefcm -serve > /tmp/fakefcm.log 2>&1 &
+          for i in $(seq 1 10); do curl -sf http://127.0.0.1:8099/_sends > /dev/null && break; sleep 1; done
 
           # 1. Encryption is on in the server; the old plaintext rows still work.
           start
@@ -89,5 +96,8 @@ jobs:
           /tmp/wsload -apikey "$KEY" -check-login legacy:12345678
           /tmp/wsload -apikey "$KEY" -in /tmp/u.tsv -check-delivery
           /tmp/wsload -apikey "$KEY" -in /tmp/u.tsv -check-aux
+          # 4. A message to a user who is offline is pushed to FCM.
+          /tmp/wsload -apikey "$KEY" -in /tmp/u.tsv -check-push 0
+          /tmp/fakefcm -expect -token wsload-1
           stop
           cat /tmp/tinode.log | grep -E "^E|encryption|retention" || true
