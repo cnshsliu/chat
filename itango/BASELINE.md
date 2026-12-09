@@ -253,6 +253,16 @@ cd server && /tmp/tinode -config=../itango/tinode.dev.conf -static_data=../itang
 The server must be started from `server/`: it loads the email templates from
 `templ/` relative to the working directory.
 
+**As a login service on the Mac** (2026-12-09): `itango/local/install-mac.sh`
+installs the launchd agent `ai.tknet.itango-chat`, which runs
+`itango/local/run-chat.sh` at login and restarts it when it dies. The script
+builds `server/tinode` from the checkout when the sources are newer, and uses
+the development config and database. Log: `~/Library/Logs/itango-chat.log`.
+`install-mac.sh status | stop | uninstall`. After pulling new server code run
+`install-mac.sh` again to rebuild and restart. It needs Docker Desktop (the
+database container); a test that wants port 6060 for its own server must stop
+it first (`install-mac.sh stop`).
+
 - Client endpoint: `ws://localhost:6060/v0/channels?apikey=KEY` (the API is served
   from the root path, there is no `/v0` prefix in the base URL).
 - Secrets in `{acc}` / `{login}` are **base64** (they decode into `[]byte`).
