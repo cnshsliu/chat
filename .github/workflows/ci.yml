@@ -101,3 +101,44 @@ jobs:
           /tmp/fakefcm -expect -token wsload-1
           stop
           cat /tmp/tinode.log | grep -E "^E|encryption|retention" || true
+
+      # The production configuration: generated with fresh secrets, the server
+      # starts with it, asks for the email to be confirmed, and refuses the
+      # development API key.
+      # The production configuration: generated with fresh secrets, the server
+      # starts with it and refuses the development API key.
+      - name: Production configuration
+        run: |
+          set -e
+          mkdir -p /tmp/prod-config/uploads
+          # wsload connects with the Origin "http://localhost": it has to be the
+          # allowed origin for the checks below.
+          itango/prod/make-config.py --domain ci.test.invalid --web-origin http://localhost \
+            --db postgres:postgres@localhost:5432/tinode_ci_prod --no-tls \
+            --smtp-host 127.0.0.1 --smtp-port 12525 --smtp-user user@example.invalid --smtp-password pw \
+            --mail-from '"iTango CI" <noreply@ci.test.invalid>' --output /tmp/prod-config > /dev/null
+          python3 - <<'PY'
+          import json
+          p = '/tmp/prod-config/tinode.prod.conf'
+          c = json.load(open(p))
+          c['listen'] = ':16060'
+          c['grpc_listen'] = ':16061'
+          c['media']['handlers']['fs']['upload_dir'] = '/tmp/prod-config/uploads'
+          assert c['max_subscriber_count'] == 500 and c['message_retention']['enabled']
+          assert c['acc_validation']['email']['required'] == ['auth'] and 'debug_response' not in json.dumps(c)
+          json.dump(c, open(p, 'w'), indent=2)
+          PY
+          cd server
+          /tmp/tinode-db -config=/tmp/prod-config/tinode.prod.conf
+          /tmp/tinode -config=/tmp/prod-config/tinode.prod.conf -static_data=../itango/static > /tmp/tinode-prod.log 2>&1 &
+          for i in $(seq 1 30); do nc -z localhost 16060 && break; sleep 1; done
+          cd ..
+          KEY=$(grep '^web:' /tmp/prod-config/api-keys.txt | cut -d' ' -f2)
+          # The new key is answered (the account is unknown: 401); the
+          # development key is refused at the handshake (403).
+          good=$(/tmp/wsload -apikey "$KEY" -check-login x:y -url ws://localhost:16060 -http "" 2>&1 || true)
+          echo "$good" | grep -q "401" || { echo "the new API key was not accepted: $good"; exit 1; }
+          bad=$(/tmp/wsload -apikey AQEAAAABAAD_rAp4DJh05a1HAwFT3A6K -check-login x:y -url ws://localhost:16060 -http "" 2>&1 || true)
+          echo "$bad" | grep -q "valid API key required" || { echo "the development API key was accepted: $bad"; exit 1; }
+          echo "production configuration: new key answered, development key refused"
+          grep -iE "^E" /tmp/tinode-prod.log | head -5
