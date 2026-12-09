@@ -5,13 +5,13 @@
 // Two modes:
 //
 //	serve: answer the server, keep every push
-//	  fakefcm -serve -listen 127.0.0.1:8099
+//	  fakefcm -serve -listen 127.0.0.1:8098
 //	  The server's "push" config points at it:
-//	    "endpoint": "http://127.0.0.1:8099/" and service-account credentials
-//	    whose "token_uri" is "http://127.0.0.1:8099/token".
+//	    "endpoint": "http://127.0.0.1:8098/" and service-account credentials
+//	    whose "token_uri" is "http://127.0.0.1:8098/token".
 //
 //	expect: wait for a push to one device token, print it, exit non-zero if none comes
-//	  fakefcm -expect -url http://127.0.0.1:8099 -token wsload-1
+//	  fakefcm -expect -url http://127.0.0.1:8098 -token wsload-1
 //
 // A device token that starts with "unregistered-" is refused the way FCM
 // refuses a token that is no longer valid; the server then deletes it.
@@ -44,7 +44,7 @@ var (
 func main() {
 	serve := flag.Bool("serve", false, "stand in for FCM and record the pushes")
 	expect := flag.Bool("expect", false, "wait for a push to -token, print it, exit non-zero if none comes")
-	listen := flag.String("listen", "127.0.0.1:8099", "-serve: address to listen on")
+	listen := flag.String("listen", "127.0.0.1:8098", "-serve: address to listen on")
 	url := flag.String("url", "http://"+*listen, "-expect: where the serving fakefcm listens")
 	token := flag.String("token", "", "-expect: device token the push must be addressed to")
 	timeout := flag.Duration("timeout", 30*time.Second, "-expect: how long to wait")

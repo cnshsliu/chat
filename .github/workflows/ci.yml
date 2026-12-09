@@ -67,9 +67,9 @@ jobs:
           # The server pushes through a stand-in for FCM (see "push" in
           # itango/tinode.ci.conf): it issues the OAuth token and records the pushes.
           openssl genrsa -out /tmp/fcm-key.pem 2048
-          jq -n --rawfile pk /tmp/fcm-key.pem '{type:"service_account",project_id:"ci-fake",private_key_id:"0",private_key:$pk,client_email:"fcm@ci-fake.iam.gserviceaccount.com",client_id:"1",token_uri:"http://127.0.0.1:8099/token"}' > /tmp/fcm-credentials.json
+          jq -n --rawfile pk /tmp/fcm-key.pem '{type:"service_account",project_id:"ci-fake",private_key_id:"0",private_key:$pk,client_email:"fcm@ci-fake.iam.gserviceaccount.com",client_id:"1",token_uri:"http://127.0.0.1:8098/token"}' > /tmp/fcm-credentials.json
           /tmp/fakefcm -serve > /tmp/fakefcm.log 2>&1 &
-          for i in $(seq 1 10); do curl -sf http://127.0.0.1:8099/_sends > /dev/null && break; sleep 1; done
+          for i in $(seq 1 10); do curl -sf http://127.0.0.1:8098/_sends > /dev/null && break; sleep 1; done
 
           # 1. Encryption is on in the server; the old plaintext rows still work.
           start
