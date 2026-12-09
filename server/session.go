@@ -989,6 +989,28 @@ func (s *Session) login(msg *ClientComMessage) {
 			// Get a list of credentials which have not been validated.
 			_, missing, _ = stringSliceDelta(globals.authValidators[rec.AuthLevel], validated)
 		}
+		// A method the client just tried to confirm is left alone: a wrong
+		// code must not trigger a new message, which would invalidate nothing
+		// but fill the mailbox.
+		var unattempted []string
+		for _, method := range missing {
+			attempted := false
+			for _, cr := range msg.Login.Cred {
+				if cr.Method == method && cr.Response != "" {
+					attempted = true
+				}
+			}
+			if !attempted {
+				unattempted = append(unattempted, method)
+			}
+		}
+		if len(unattempted) > 0 {
+			// The session is not authenticated, so the client cannot ask for
+			// the message again itself: send a fresh validation message for
+			// every credential still missing (iTango). The password was
+			// verified above, so this reaches the account's own mailbox only.
+			requestValidation(rec.Uid, unattempted, s.lang)
+		}
 	}
 	if err != nil {
 		logs.Warn.Println("s.login: failed to validate credentials:", err, s.sid)
@@ -1054,6 +1076,25 @@ func (s *Session) authSecretReset(params []byte) error {
 	}
 
 	return validator.ResetSecret(credValue, authScheme, s.lang, code, resetParams)
+}
+
+// requestValidation sends a new validation message for each of the user's
+// unvalidated credentials of the given methods. Failures are logged: the
+// reply to the login does not depend on them.
+func requestValidation(uid types.Uid, methods []string, lang string) {
+	for _, method := range methods {
+		validator := store.Store.GetValidator(method)
+		if validator == nil {
+			continue
+		}
+		cred, err := store.Users.GetActiveCred(uid, method)
+		if err != nil || cred == nil {
+			continue
+		}
+		if _, err := validator.Request(uid, cred.Value, lang, "", nil); err != nil {
+			logs.Warn.Println("validation request failed:", method, err)
+		}
+	}
 }
 
 // onLogin performs steps after successful authentication.
