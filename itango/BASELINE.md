@@ -253,6 +253,14 @@ cd server && /tmp/tinode -config=../itango/tinode.dev.conf -static_data=../itang
 The server must be started from `server/`: it loads the email templates from
 `templ/` relative to the working directory.
 
+**Production**: `itango/prod/make-config.py` writes the production
+configuration of the chat server and the gateway from the development config:
+fresh secrets, group cap 500, retention on with the agreed periods, email
+confirmation required, CORS limited to the web client's origin, TLS from
+Let's Encrypt. See [itango/prod/README.md](prod/README.md). With confirmation
+required, a sign-in of an unconfirmed account mails a new code
+(`server/session.go`); the web client has the sign-up and the code entry.
+
 **As a login service on the Mac** (2026-12-09): `itango/local/install-mac.sh`
 installs the launchd agent `ai.tknet.itango-chat`, which runs
 `itango/local/run-chat.sh` at login and restarts it when it dies. The script

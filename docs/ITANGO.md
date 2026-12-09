@@ -16,6 +16,7 @@ mentioned behaves as documented in [API.md](API.md).
 | Encryption | The same block also seals logins, credential values, personal tags and profiles. Existing rows are converted once with `tinode-db -encrypt-pii` (server stopped). | `encryption.tag_namespaces` |
 | Push | Push notifications carry no message text unless `push_include_content` is true. | |
 | Channels | Creating or reading channels is refused unless `enable_channels` is true. | |
+| Accounts | The production configuration requires the email address to be confirmed (`acc_validation.email.required`); an account cannot be created without one, and a sign-in of an unconfirmed account mails a new code. `itango/prod/make-config.py` writes that configuration with fresh secrets. | |
 | Login | New authentication scheme `oidc`: log in with an ID token of an external OpenID Connect provider. | `auth_config.oidc` |
 
 ### Personal data at rest

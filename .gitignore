@@ -5,3 +5,6 @@
 
 # Uploaded files of the development server (media handler).
 /server/uploads/
+
+# Production configuration written by itango/prod/make-config.py: secrets.
+/itango/prod/out/
