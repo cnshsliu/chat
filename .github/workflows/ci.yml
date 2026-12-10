@@ -73,6 +73,9 @@ jobs:
 
           # 1. Encryption is on in the server; the old plaintext rows still work.
           start
+          # The account that receives abuse reports must exist before any other
+          # client says hello: the server looks it up once, at the first {hi}.
+          /tmp/wsload -apikey "$KEY" -setup -prefix abuse -count 1 -out /tmp/abuse.tsv
           /tmp/wsload -apikey "$KEY" -check-login legacy:12345678
           /tmp/wsload -apikey "$KEY" -setup -count 20 -out /tmp/u.tsv
           /tmp/wsload -apikey "$KEY" -in /tmp/u.tsv -check-delivery

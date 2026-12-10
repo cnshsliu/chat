@@ -712,6 +712,9 @@ func (messagesMapper) Save(msg *types.Message, attachmentURLs []string, readBySe
 	if err != nil {
 		return err, false
 	}
+	// The adapter replaced the id with the one the database assigned. With
+	// the sealed copy it did so on the copy: the caller keeps the message.
+	msg.SetUid(toStore.Uid())
 
 	markedReadBySender := false
 	// Mark message as read by the sender.

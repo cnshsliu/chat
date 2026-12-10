@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"strings"
+	"sync"
 	"time"
 
 	gh "github.com/gorilla/handlers"
@@ -46,10 +47,9 @@ import (
 	_ "github.com/tinode/chat/server/push/stdout"
 	_ "github.com/tinode/chat/server/push/tnpg"
 
+	// Credential validators
 	"github.com/tinode/chat/server/media"
 	"github.com/tinode/chat/server/store"
-
-	// Credential validators
 	_ "github.com/tinode/chat/server/validate/email"
 	_ "github.com/tinode/chat/server/validate/tel"
 	"google.golang.org/grpc"
@@ -200,6 +200,13 @@ var globals struct {
 	// Country code to assign to sessions by default.
 	defaultCountryCode string
 
+	// Login of the account that receives abuse reports, from the config.
+	abuseReportLogin string
+	// User ID ("usr…") of that account, "" when none is configured or the
+	// login is unknown; resolved once.
+	abuseReportUser string
+	abuseReportOnce sync.Once
+
 	// Time before the call is dropped if not answered.
 	callEstablishmentTimeout int
 
@@ -315,6 +322,14 @@ type configType struct {
 	// when the country isn't specified by the client explicitly and
 	// it's impossible to infer it.
 	DefaultCountryCode string `json:"default_country_code"`
+
+	// Login of the account that receives abuse reports from the clients, or
+	// empty. The server tells the clients its user ID in the {hi} reply
+	// ("abuseReport"); the clients send their reports to it as messages. The
+	// server itself cannot review conversations: it deletes messages once
+	// they are received (decision of 2026-12-09: a report carries the
+	// reporter's own evidence).
+	AbuseReportLogin string `json:"abuse_report_login"`
 	// Permit hard-deleting messages in p2p topics for both participants.
 	// If it's set to 'false' then the message is only deleted for the peer who issued the command.
 	// If it's 'true' then the message is deleted completely by either participant.
@@ -630,6 +645,10 @@ func main() {
 	}
 	// If account deletion is disabled.
 	globals.permanentAccounts = config.PermanentAccounts
+
+	globals.abuseReportUser = ""
+	globals.abuseReportOnce = sync.Once{}
+	globals.abuseReportLogin = config.AbuseReportLogin
 
 	globals.useXForwardedFor = config.UseXForwardedFor
 	globals.defaultCountryCode = config.DefaultCountryCode

@@ -16,6 +16,7 @@ import (
 	"github.com/tinode/chat/server/auth"
 	backend "github.com/tinode/chat/server/db/postgres"
 	"github.com/tinode/chat/server/logs"
+	_ "github.com/tinode/chat/server/media/fs"
 	"github.com/tinode/chat/server/store"
 	"github.com/tinode/chat/server/store/types"
 )
@@ -577,5 +578,56 @@ func TestUpgradeWidensPiiColumns(t *testing.T) {
 	}
 	if err := adp.CheckDbVersion(); err != nil {
 		t.Errorf("the open adapter must accept the schema after the upgrade: %v", err)
+	}
+}
+
+// A message with an attachment must be linked to the uploaded file, with
+// encryption on as well: the store seals a copy of the message, and the
+// database id lands on the copy.
+func TestMessageAttachmentLinkWithEncryption(t *testing.T) {
+	piiConfig(t, "k1", "k1")
+	piiStore(t)
+	piiCleanup(t)
+	if err := store.Store.UseMediaHandler("fs", `{"upload_dir": "`+t.TempDir()+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	uid := piiUser(t, "attach")
+	fd := &types.FileDef{ObjHeader: types.ObjHeader{Id: store.Store.GetUidString()}, User: uid.String(), MimeType: "image/png", Size: 4}
+	if err := store.Files.StartUpload(fd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Files.FinishUpload(fd, true, 4); err != nil {
+		t.Fatal(err)
+	}
+	url := "/v0/file/s/" + fd.Id + ".png"
+	if store.Store.GetMediaHandler().GetIdFromUrl(url).IsZero() {
+		t.Fatalf("the file id is not recognised in %s", url)
+	}
+	tpc := &types.Topic{ObjHeader: types.ObjHeader{Id: piiTopic}, State: types.StateOK}
+	if err := store.Topics.Create(tpc, uid, nil); err != nil {
+		t.Fatal(err)
+	}
+	msg := &types.Message{ObjHeader: types.ObjHeader{Id: piiTopic}, Topic: piiTopic, From: uid.String(),
+		Content: "with attachment " + fd.Id}
+	if err, _ := store.Messages.Save(msg, []string{url}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// The message carries the id of the stored row (a small serial), not the
+	// one the store made up before saving.
+	var stored int64
+	if err := db.QueryRow(ctx, "SELECT id FROM messages WHERE topic=$1 AND seqid=$2", piiTopic, msg.SeqId).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if int64(msg.Uid()) != stored {
+		t.Errorf("message id after save: %d, the stored row is %d", int64(msg.Uid()), stored)
+	}
+	// The link points at the stored row and at the uploaded file.
+	var links int
+	if err := db.QueryRow(ctx, "SELECT COUNT(*) FROM filemsglinks WHERE msgid=$1 AND fileid=$2", stored, store.DecodeUid(types.ParseUid(fd.Id))).Scan(&links); err != nil {
+		t.Fatal(err)
+	}
+	if links != 1 {
+		t.Errorf("the message is not linked to its file: %d link(s)", links)
 	}
 }

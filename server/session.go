@@ -775,6 +775,13 @@ func (s *Session) hello(msg *ClientComMessage) {
 		if globals.callEstablishmentTimeout > 0 {
 			params["callTimeout"] = globals.callEstablishmentTimeout
 		}
+		if globals.abuseReportUser == "" {
+			resolveAbuseReportUser()
+		}
+		if globals.abuseReportUser != "" {
+			// Where the clients send abuse reports (decision of 2026-12-09).
+			params["abuseReport"] = globals.abuseReportUser
+		}
 
 		if s.proto == GRPC {
 			// gRPC client may need server address to be able to fetch large files over http(s).
@@ -1076,6 +1083,24 @@ func (s *Session) authSecretReset(params []byte) error {
 	}
 
 	return validator.ResetSecret(credValue, authScheme, s.lang, code, resetParams)
+}
+
+// resolveAbuseReportUser finds the user ID of the account named by
+// "abuse_report_login". A login that does not exist leaves reports off.
+func resolveAbuseReportUser() {
+	globals.abuseReportOnce.Do(func() {
+		login := globals.abuseReportLogin
+		if login == "" {
+			return
+		}
+		uid, _, _, _, err := store.Users.GetAuthUniqueRecord("basic", login)
+		if err != nil || uid.IsZero() {
+			logs.Warn.Println("abuse_report_login:", "no account with the login '"+login+"'; abuse reports are off")
+			return
+		}
+		globals.abuseReportUser = uid.UserId()
+		logs.Info.Println("Abuse reports go to", globals.abuseReportUser)
+	})
 }
 
 // requestValidation sends a new validation message for each of the user's

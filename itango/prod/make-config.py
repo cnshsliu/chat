@@ -80,6 +80,7 @@ def main():
     ap.add_argument('--smtp-password', default='')
     ap.add_argument('--mail-from', default='', help='sender address, e.g. "iTango" <noreply@example.com>')
     ap.add_argument('--output', default=os.path.join(HERE, 'out'))
+    ap.add_argument('--abuse-login', default='', help='login of the account that receives abuse reports (it must exist when the server starts; empty leaves reports off)')
     ap.add_argument('--force', action='store_true', help='overwrite existing files (the old secrets stop working)')
     args = ap.parse_args()
 
@@ -120,6 +121,7 @@ def main():
     cfg['grpc_listen'] = ':16060'
     cfg['api_key_salt'] = api_salt
     cfg['max_subscriber_count'] = 500
+    cfg['abuse_report_login'] = args.abuse_login
     cfg['allowed_origins'] = [args.web_origin]
     cfg['media']['handlers']['fs']['cors_origins'] = [args.web_origin]
     cfg['media']['handlers']['fs']['upload_dir'] = '/var/lib/itango/uploads'
