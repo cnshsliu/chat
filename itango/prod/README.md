@@ -40,7 +40,7 @@ marked below.
 | `tls` | on, certificates from Let's Encrypt for `--domain` (`--no-tls` when a reverse proxy terminates TLS) | |
 | `push` (fcm, stdout) | off | no push service is configured yet |
 | `auth_config.oidc` | placeholders (optional) | external login is off until a provider is chosen |
-| `abuse_report_login` | from `--abuse-login`, else off | where the clients send abuse reports (the account's login; create the account before the server starts) |
+| `abuse_report_login` | from `--abuse-login`, else off | where the clients send abuse reports (the account's login; the server names it in `{hi}` as soon as the account exists — creating it later needs no restart) |
 | `acc_gc_config` | on | accounts that never confirmed their email are deleted after 30 days |
 
 ## Email confirmation and the clients

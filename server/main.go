@@ -202,10 +202,13 @@ var globals struct {
 
 	// Login of the account that receives abuse reports, from the config.
 	abuseReportLogin string
-	// User ID ("usr…") of that account, "" when none is configured or the
-	// login is unknown; resolved once.
+	// abuseReportUser is the user ID ("usr…") of that account, "" when reports
+	// are off: not configured, or the login does not exist (yet). Guarded by
+	// abuseReportMu because sessions resolve it as they say hello.
+	abuseReportMu   sync.Mutex
 	abuseReportUser string
-	abuseReportOnce sync.Once
+	// abuseReportWarned keeps the "no such account" warning to one line.
+	abuseReportWarned bool
 
 	// Time before the call is dropped if not answered.
 	callEstablishmentTimeout int
@@ -647,7 +650,7 @@ func main() {
 	globals.permanentAccounts = config.PermanentAccounts
 
 	globals.abuseReportUser = ""
-	globals.abuseReportOnce = sync.Once{}
+	globals.abuseReportWarned = false
 	globals.abuseReportLogin = config.AbuseReportLogin
 
 	globals.useXForwardedFor = config.UseXForwardedFor

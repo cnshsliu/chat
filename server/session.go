@@ -775,12 +775,9 @@ func (s *Session) hello(msg *ClientComMessage) {
 		if globals.callEstablishmentTimeout > 0 {
 			params["callTimeout"] = globals.callEstablishmentTimeout
 		}
-		if globals.abuseReportUser == "" {
-			resolveAbuseReportUser()
-		}
-		if globals.abuseReportUser != "" {
-			// Where the clients send abuse reports (decision of 2026-12-09).
-			params["abuseReport"] = globals.abuseReportUser
+		// Where the clients send abuse reports (decision of 2026-12-09).
+		if desk := abuseReportUser(); desk != "" {
+			params["abuseReport"] = desk
 		}
 
 		if s.proto == GRPC {
@@ -1085,22 +1082,34 @@ func (s *Session) authSecretReset(params []byte) error {
 	return validator.ResetSecret(credValue, authScheme, s.lang, code, resetParams)
 }
 
-// resolveAbuseReportUser finds the user ID of the account named by
-// "abuse_report_login". A login that does not exist leaves reports off.
-func resolveAbuseReportUser() {
-	globals.abuseReportOnce.Do(func() {
-		login := globals.abuseReportLogin
-		if login == "" {
-			return
+// abuseReportUser returns the user ID of the account named by
+// "abuse_report_login", or "" when there is none. The lookup happens at the
+// first hello which needs it and the answer is remembered. A login that does
+// not exist yet is asked for again by the next hello: the account can be
+// created after the server has started, and reports then turn themselves on
+// without a restart.
+func abuseReportUser() string {
+	globals.abuseReportMu.Lock()
+	defer globals.abuseReportMu.Unlock()
+
+	if globals.abuseReportUser != "" || globals.abuseReportLogin == "" {
+		return globals.abuseReportUser
+	}
+
+	uid, _, _, _, err := store.Users.GetAuthUniqueRecord("basic", globals.abuseReportLogin)
+	if err != nil || uid.IsZero() {
+		// The server answers hellos continuously, so say it once.
+		if !globals.abuseReportWarned {
+			globals.abuseReportWarned = true
+			logs.Warn.Println("abuse_report_login:",
+				"no account with the login '"+globals.abuseReportLogin+"'; abuse reports are off until it exists")
 		}
-		uid, _, _, _, err := store.Users.GetAuthUniqueRecord("basic", login)
-		if err != nil || uid.IsZero() {
-			logs.Warn.Println("abuse_report_login:", "no account with the login '"+login+"'; abuse reports are off")
-			return
-		}
-		globals.abuseReportUser = uid.UserId()
-		logs.Info.Println("Abuse reports go to", globals.abuseReportUser)
-	})
+		return ""
+	}
+
+	globals.abuseReportUser = uid.UserId()
+	logs.Info.Println("Abuse reports go to", globals.abuseReportUser)
+	return globals.abuseReportUser
 }
 
 // requestValidation sends a new validation message for each of the user's
