@@ -368,7 +368,6 @@ func main() {
 		// access from the other account's defaults, so an account created without
 		// them cannot receive messages from anyone.
 		user.Access = types.DefaultAccess{Auth: types.ModeCAuth, Anon: types.ModeNone}
-		store.Users.Create(&user, nil)
 
 		if _, err := store.Users.Create(&user, nil); err != nil {
 			log.Fatalln("Failed to create ROOT user:", err)

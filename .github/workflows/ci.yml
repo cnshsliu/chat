@@ -61,6 +61,9 @@ jobs:
             JRWP*) echo "-add_root created a '$access' account" ;;
             *) echo "-add_root created an account with default access '$access'"; exit 1 ;;
           esac
+          orphan=$(psql postgresql://postgres:postgres@localhost:5432/tinode_root_check -Atc \
+            "SELECT count(*) FROM users u LEFT JOIN auth a ON a.userid = u.id WHERE a.id IS NULL")
+          test "$orphan" = 0 || { echo "-add_root left $orphan account(s) with no auth record"; exit 1; }
 
       - name: Smoke test (real server)
         run: |
