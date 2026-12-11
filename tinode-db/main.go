@@ -371,6 +371,14 @@ func main() {
 		}
 
 		authHandler := store.Store.GetAuthHandler("basic")
+		if !authHandler.IsInitialized() {
+			// genDb() initializes the handler as a side effect of writing sample
+			// data. Without it the record below is stored under a blank scheme,
+			// so the account it creates can never log in.
+			if err := authHandler.Init(json.RawMessage(`{"add_to_tags": true}`), "basic"); err != nil {
+				log.Fatalln("Failed to initialize basic auth handler:", err)
+			}
+		}
 		if _, err := authHandler.AddRecord(&auth.Rec{Uid: user.Uid(), AuthLevel: auth.LevelRoot},
 			[]byte(uname+":"+password), ""); err != nil {
 			store.Users.Delete(user.Uid(), true)

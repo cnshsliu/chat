@@ -43,6 +43,19 @@ jobs:
         run: go test ./server/ ./server/auth/... ./server/store/... ./server/drafty/ ./server/media/... ./server/ringhash/ -count=1
       - name: Database tests
         run: go test -tags postgres ./server/db/postgres/tests/ -count=1
+      # -add_root without -data: the sample-data generator is what normally
+      # initializes the basic auth handler, so without it the root record used to
+      # be written under a blank scheme and the account could never log in.
+      - name: Root account without sample data
+        run: |
+          set -e
+          sed 's|"DBName": "tinode"|"DBName": "tinode_root_check"|' itango/tinode.ci.conf > /tmp/rootcheck.conf
+          /tmp/tinode-db -config=/tmp/rootcheck.conf -add_root=rootcheck:12345678
+          scheme=$(psql postgresql://postgres:postgres@localhost:5432/tinode_root_check -Atc \
+            "SELECT scheme FROM auth WHERE authlvl = 30")
+          test "$scheme" = basic || { echo "-add_root wrote scheme '$scheme'"; exit 1; }
+          echo "-add_root wrote a '$scheme' record"
+
       - name: Smoke test (real server)
         run: |
           set -e
