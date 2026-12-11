@@ -44,17 +44,23 @@ jobs:
       - name: Database tests
         run: go test -tags postgres ./server/db/postgres/tests/ -count=1
       # -add_root without -data: the sample-data generator is what normally
-      # initializes the basic auth handler, so without it the root record used to
-      # be written under a blank scheme and the account could never log in.
+      # initializes the basic auth handler and fills in the account's default
+      # access, so on its own -add_root used to write a record under a blank
+      # scheme and an account nobody could message.
       - name: Root account without sample data
         run: |
           set -e
           sed 's|"DBName": "tinode"|"DBName": "tinode_root_check"|' itango/tinode.ci.conf > /tmp/rootcheck.conf
           /tmp/tinode-db -config=/tmp/rootcheck.conf -add_root=rootcheck:12345678
-          scheme=$(psql postgresql://postgres:postgres@localhost:5432/tinode_root_check -Atc \
-            "SELECT scheme FROM auth WHERE authlvl = 30")
-          test "$scheme" = basic || { echo "-add_root wrote scheme '$scheme'"; exit 1; }
-          echo "-add_root wrote a '$scheme' record"
+          psql postgresql://postgres:postgres@localhost:5432/tinode_root_check -Atc \
+            "SELECT scheme FROM auth WHERE authlvl = 30" | grep -qx basic || {
+            echo "-add_root did not write a basic auth record"; exit 1; }
+          access=$(psql postgresql://postgres:postgres@localhost:5432/tinode_root_check -Atc \
+            "SELECT access->>'Auth' FROM users WHERE id = (SELECT userid FROM auth WHERE authlvl = 30)")
+          case "$access" in
+            JRWP*) echo "-add_root created a '$access' account" ;;
+            *) echo "-add_root created an account with default access '$access'"; exit 1 ;;
+          esac
 
       - name: Smoke test (real server)
         run: |

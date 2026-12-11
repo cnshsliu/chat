@@ -364,6 +364,10 @@ func main() {
 		user.Public = &card{
 			Fn: "ROOT " + uname,
 		}
+		// The default access of a normal account. In a P2P topic each side gets its
+		// access from the other account's defaults, so an account created without
+		// them cannot receive messages from anyone.
+		user.Access = types.DefaultAccess{Auth: types.ModeCAuth, Anon: types.ModeNone}
 		store.Users.Create(&user, nil)
 
 		if _, err := store.Users.Create(&user, nil); err != nil {
