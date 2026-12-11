@@ -348,7 +348,9 @@ func main() {
 	// Create root user account.
 	if *addRoot != "" {
 		var password string
-		parts := strings.Split(*addRoot, ":")
+		// The login ends at the first colon, the rest is the password: same split as
+		// the basic auth handler does when the account logs in.
+		parts := strings.SplitN(*addRoot, ":", 2)
 		uname := parts[0]
 		if len(uname) < 3 {
 			log.Fatalf("Failed to create a ROOT user: username '%s' is too short", uname)
