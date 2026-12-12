@@ -27,6 +27,9 @@ What is switched on or tightened, compared with the development config:
     acc_validation.email     required for every normal account; the debug
                              response and the SMS validator are removed
     media.fs.cors_origins    the web client's origin only
+    media.use_handler        'fs' unless --media-handler=s3; then the client uploads
+                             straight to the bucket and this server only signs and
+                             checks the address (--attachment-days expires it)
     allowed_origins          the web client's origin only (WebSocket)
     tls                      on, certificates from Let's Encrypt for --domain
     fcm, stdout pushes       off (no push service is configured yet)
@@ -80,7 +83,18 @@ def main():
     ap.add_argument('--smtp-password', default='')
     ap.add_argument('--mail-from', default='', help='sender address, e.g. "iTango" <noreply@example.com>')
     ap.add_argument('--output', default=os.path.join(HERE, 'out'))
-    ap.add_argument('--abuse-login', default='', help='login of the account that receives abuse reports (it must exist when the server starts; empty leaves reports off)')
+    ap.add_argument('--abuse-login', default='', help='login of the account that receives abuse reports (empty leaves reports off; the account may be created later — the server asks again until it exists)')
+    ap.add_argument('--media-handler', choices=['fs', 's3'], default='fs',
+                    help="where attachments are stored: 'fs' keeps them on this server (default), 's3' sends the client to an S3-compatible bucket")
+    ap.add_argument('--s3-bucket', default='', help='bucket for attachments when --media-handler=s3')
+    ap.add_argument('--s3-region', default='', help='region of the bucket, e.g. ap-guangdong or auto (Cloudflare R2)')
+    ap.add_argument('--s3-endpoint', default='', help="endpoint of an S3-compatible service, e.g. https://s3.ap-guangdong.myqcloud.com (empty for AWS)")
+    ap.add_argument('--s3-access-key', default='', help='access key id for the bucket')
+    ap.add_argument('--s3-secret-key', default='', help='secret access key for the bucket')
+    ap.add_argument('--s3-path-style', action='store_true',
+                    help='address the bucket as <endpoint>/<bucket>/… instead of <bucket>.<endpoint>/… (MinIO and some vendors need it)')
+    ap.add_argument('--attachment-days', type=int, default=30,
+                    help='how long a bucket created by the server keeps attachments (PRD Q4: a relay, not an archive); 0 leaves the bucket alone')
     ap.add_argument('--force', action='store_true', help='overwrite existing files (the old secrets stop working)')
     args = ap.parse_args()
 
@@ -125,6 +139,27 @@ def main():
     cfg['allowed_origins'] = [args.web_origin]
     cfg['media']['handlers']['fs']['cors_origins'] = [args.web_origin]
     cfg['media']['handlers']['fs']['upload_dir'] = '/var/lib/itango/uploads'
+    if args.media_handler == 's3':
+        # The bytes of an attachment then go between the client and the bucket: this
+        # server only issues and checks the address (PRD R-M2, itango/MEDIA.md).
+        cfg['media']['use_handler'] = 's3'
+        cfg['media']['handlers']['s3'] = {
+            'bucket': args.s3_bucket or PLACEHOLDER,
+            'region': args.s3_region or PLACEHOLDER,
+            'endpoint': args.s3_endpoint,
+            'access_key_id': args.s3_access_key or PLACEHOLDER,
+            'secret_access_key': args.s3_secret_key or PLACEHOLDER,
+            'force_path_style': args.s3_path_style,
+            'disable_ssl': False,
+            'serve_url': '/v0/file/s/',
+            # A browser uploads PUT and downloads GET from this origin.
+            'cors_origins': [args.web_origin],
+            # Long enough for one upload to finish, short enough that an abandoned
+            # address is not a standing invitation.
+            'presign_ttl': 900,
+            'cache_control': 'max-age=86400',
+            'attachment_days': args.attachment_days,
+        }
 
     cfg['tls'] = {
         'enabled': not args.no_tls,
@@ -220,7 +255,16 @@ uid_key = {uid_key}
 token_key = {token_key}   # serial 1
 api_key_salt = {api_salt}
 encryption_prod1 = {enc_key}
-''' + ''.join(f'api_key_{app} = {key}\n' for app, key in keys.items()))
+''' + ''.join(f'api_key_{app} = {key}\n' for app, key in keys.items()) +
+          ('''
+# Not generated here but held by tinode.prod.conf (mode 0600): the bucket
+# credentials. The bucket also needs the lifecycle rule the server writes only when it
+# creates the bucket itself; if the bucket already exists, set the expiry there too, and
+# allow PUT in its CORS.
+s3_bucket = %s
+s3_endpoint = %s
+s3_access_key_id = %s
+''' % (args.s3_bucket or '(none)', args.s3_endpoint or '(aws)', args.s3_access_key or '(none)') if args.media_handler == 's3' else ''))
 
     for n in names:
         os.chmod(os.path.join(out, n), 0o600)

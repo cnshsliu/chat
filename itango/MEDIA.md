@@ -1,8 +1,9 @@
 # Media: getting the bytes off the chat server (PRD R-M2, Q4)
 
-Status: **phase 1 (server) implemented 2026-12-12; phases 2-4 open.** Every claim
-below is cited, and the load-bearing one — that the address signs the type and the
-length — is measured in `server/media/s3/s3_test.go` rather than assumed.
+Status: **phases 1-3 implemented 2026-12-12 (server, SDK, deployment config); phase 4
+(the client picking video and files) is open.** Every claim below is cited, and the
+load-bearing one — that the address signs the type and the length — is measured in
+`server/media/s3/s3_test.go` rather than assumed.
 
 ## Where things stand today
 
@@ -127,10 +128,23 @@ issue an address — and a test can too.
    `src/large-file.test.js`: 10 checks over a fake transport, including the two
    properties above (verified by mutation: making the fallback unconditional breaks
    exactly those tests).
-3. **Config + deploy** (`chat/itango/prod`): an s3 block with real values
-   (`make-config.py`), R2 for the overseas node and OSS/COS for the mainland one
-   (Q4: 存储选型必须分区域), bucket lifecycle rules for the "temporary relay"
-   behaviour, and CORS on the bucket for PUT from the web origin.
+3. **Config + deploy** (`chat/itango/prod`) — **done 2026-12-12**. `make-config.py`
+   gained `--media-handler fs|s3` (default `fs`, so an existing deployment's output is
+   unchanged), `--s3-bucket/--s3-region/--s3-endpoint/--s3-access-key/--s3-secret-key/
+   --s3-path-style` and `--attachment-days` (30). The bucket's own setup:
+   - **expiry**: `Init` now writes a lifecycle rule when it *creates* a bucket
+     (`attachment_days`), and never touches the rules of a bucket which already
+     existed — expiring somebody else's objects is not this server's decision. A
+     pre-existing bucket gets the rule by hand; the checklist says so.
+   - **CORS**: the rule written for a new bucket allows `PUT` as well as `GET, HEAD`
+     (it used to allow only the latter, which would have blocked every browser
+     upload against a bucket this code created).
+   - **region split** (Q4): one deployment per region — R2 overseas for the free
+     egress, OSS/COS for mainland users — because the config holds one endpoint.
+   Verified against a local fake S3 with a server started from the generated config:
+   `HEAD bucket → PUT bucket → PUT ?cors → PUT ?lifecycle`, no startup errors — which
+   is also the check that the JSON key names match the Go struct tags (a typo there is
+   silent).
 4. **Client** (`web`): raise the picker beyond images, add `videoUrl`/`fileRef`
    helpers, render VD (`<video controls>`) and EX (a download chip), add
    `Drafty.appendVideo` to the SDK, then R-M1 becomes real.

@@ -56,6 +56,43 @@ Accounts can only be created with an email address (the server refuses
 otherwise). The web client has the sign-up and the code entry; a native client
 needs the same two screens.
 
+## Attachments
+
+Default is `fs`: the chat server receives the file and stores it under
+`/var/lib/itango/uploads`. `--media-handler s3` switches attachments to an
+S3-compatible bucket, whereupon **this server no longer sees the bytes**: the client
+asks for an address, PUTs to the bucket, and asks the server to confirm what arrived
+(the design and the reason for it are in `itango/MEDIA.md`).
+
+```sh
+itango/prod/make-config.py … --media-handler s3 \
+    --s3-bucket itango-attachments --s3-region ap-guangdong \
+    --s3-endpoint https://s3.ap-guangdong.myqcloud.com \
+    --s3-access-key AKID… --s3-secret-key '…'
+```
+
+Two things to decide, not to guess:
+
+- **Region split (PRD Q4)**: one bucket is not enough. Overseas, Cloudflare R2
+  (`--s3-endpoint https://<account>.r2.cloudflarestorage.com --s3-region auto`) because
+  its egress is free; for mainland users, OSS or COS, because an overseas bucket makes
+  image loading crawl there. The server config takes one endpoint, so this is one
+  deployment per region, not one flag.
+- **`--s3-path-style`**: some vendors (MinIO, and R2 with custom domains) need
+  `<endpoint>/<bucket>/…`. Without it the client gets an address it cannot reach.
+
+The bucket needs, and `--attachment-days` (30 by default) arranges when the bucket is
+created by the server:
+
+- an expiry rule, because an attachment is a relay and not an archive — set it by hand
+  if the bucket already exists (the server deliberately does not change somebody else's
+  bucket);
+- CORS allowing `PUT` from `--web-origin` — the server writes that rule for a bucket it
+  creates; a bucket that predates it needs it added, or the browser upload fails before
+  the request is even sent;
+- lifecycle costs below the object's own size: with a 45-day expiry the bucket holds the
+  traffic of 45 days of a chat, not the history of the service.
+
 ## Checklist before opening the service
 
 1. Secrets generated with `make-config.py`, stored in the vault, the files never committed.
@@ -63,5 +100,7 @@ needs the same two screens.
 3. TLS: the certificate is issued, the redirect from :80 works.
 4. The API keys are built into the clients; the `root` key is not.
 5. The gateway runs with `gateway.prod.toml` (same token key), its CORS origin is the web client.
-6. Retention sweep is on (it is, in the generated config) and `uploads/` is on a disk with room.
+6. Retention sweep is on (it is, in the generated config). For `fs`: `uploads/` is on a
+   disk with room. For `s3`: the bucket exists in the user's region, its expiry rule and
+   its CORS (`PUT` from the web origin) are set, and `--attachment-days` matches them.
 7. The web client is served from `--web-origin`, and from nowhere else.
