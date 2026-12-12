@@ -88,7 +88,10 @@ def main():
                     help="where attachments are stored: 'fs' keeps them on this server (default), 's3' sends the client to an S3-compatible bucket")
     ap.add_argument('--s3-bucket', default='', help='bucket for attachments when --media-handler=s3')
     ap.add_argument('--s3-region', default='', help='region of the bucket, e.g. ap-guangdong or auto (Cloudflare R2)')
-    ap.add_argument('--s3-endpoint', default='', help="endpoint of an S3-compatible service, e.g. https://s3.ap-guangdong.myqcloud.com (empty for AWS)")
+    ap.add_argument('--s3-endpoint', default='',
+                    help="endpoint of an S3-compatible service, e.g. https://s3.ap-guangdong.myqcloud.com (empty for AWS). "
+                         "Write the scheme when it is not https — the generated config never disables TLS, so a bare "
+                         "host becomes https:// and a plain-HTTP MinIO is unreachable (pass http://host:port instead)")
     ap.add_argument('--s3-access-key', default='', help='access key id for the bucket')
     ap.add_argument('--s3-secret-key', default='', help='secret access key for the bucket')
     ap.add_argument('--s3-path-style', action='store_true',

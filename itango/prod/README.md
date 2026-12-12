@@ -80,6 +80,13 @@ Two things to decide, not to guess:
   deployment per region, not one flag.
 - **`--s3-path-style`**: some vendors (MinIO, and R2 with custom domains) need
   `<endpoint>/<bucket>/…`. Without it the client gets an address it cannot reach.
+- **The endpoint's scheme**: an endpoint without `://` is given one from `disable_ssl`,
+  which the generated config always leaves off — so a bare host means `https://`. That is
+  right for every real service and it is what you want in production. Where the storage is
+  plain HTTP (MinIO on a laptop, an in-network endpoint without TLS) write the scheme
+  yourself: `--s3-endpoint http://127.0.0.1:9000`. The address handed to the browser is
+  built on this base, so a wrong scheme here is a client that cannot upload, not a warning
+  in a log.
 
 The bucket needs, and `--attachment-days` (30 by default) arranges when the bucket is
 created by the server:
