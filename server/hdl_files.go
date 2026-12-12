@@ -24,6 +24,7 @@ import (
 
 	"github.com/tinode/chat/pbx"
 	"github.com/tinode/chat/server/logs"
+	"github.com/tinode/chat/server/media"
 	"github.com/tinode/chat/server/store"
 	"github.com/tinode/chat/server/store/types"
 	"google.golang.org/grpc/peer"
@@ -276,6 +277,22 @@ func largeFileReceiveHTTP(wrt http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// A direct upload: the client asks for an address, sends the content to the
+	// storage itself, then says it is done. Neither of those two requests has a body.
+	switch mode := req.FormValue("mode"); mode {
+	case "direct":
+		largeFileUploadLocation(writeHttpResponse, req, uid, msgID, now, mh)
+		return
+	case "complete":
+		largeFileUploadComplete(writeHttpResponse, req, uid, msgID, now, mh)
+		return
+	case "":
+		// An upload with the content in it: handled below.
+	default:
+		writeHttpResponse(ErrMalformed(msgID, "", now), errors.New("unknown upload mode '"+mode+"'"))
+		return
+	}
+
 	file, header, err := req.FormFile("file")
 	if err != nil {
 		logs.Info.Println("media upload: invalid multipart form", err)
@@ -348,6 +365,153 @@ func largeFileReceiveHTTP(wrt http.ResponseWriter, req *http.Request) {
 
 	writeHttpResponse(NoErrParams(msgID, "", now, params), nil)
 	logs.Info.Println("media upload: ok", fdef.Id, fdef.Location)
+}
+
+// isAllowedMimeType reports whether a type the client declared may be stored at all.
+// The path which receives the bytes sniffs them and prefers the sniffed type; a direct
+// upload has nothing to sniff, so the declared type is the only one there is — it is
+// signed into the upload address and served back on download.
+func isAllowedMimeType(mimeType string) bool {
+	for _, allowed := range allowedMimeTypes {
+		if strings.HasPrefix(mimeType, allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+// largeFileUploadLocation answers mode=direct: it reserves the file and returns the
+// address to PUT the content to. The server neither receives nor stores a byte.
+func largeFileUploadLocation(
+	write func(*ServerComMessage, error), req *http.Request, uid types.Uid, msgID string, now time.Time, mh media.Handler) {
+
+	uploader, ok := mh.(media.DirectUploader)
+	if !ok {
+		// e.g. the file system handler: the deployment stores files on this server, so
+		// there is nowhere else to send them. Upload with the content instead.
+		write(ErrOperationNotAllowed(msgID, "", now), errors.New("the media handler does not accept direct uploads"))
+		return
+	}
+
+	size, err := strconv.ParseInt(req.FormValue("size"), 10, 64)
+	if err != nil || size <= 0 {
+		write(ErrMalformed(msgID, "", now), errors.New("a positive 'size' is required"))
+		return
+	}
+	if globals.maxFileUploadSize > 0 && size > globals.maxFileUploadSize {
+		write(ErrTooLarge(msgID, "", now), errors.New("the declared size exceeds the limit"))
+		return
+	}
+
+	mimeType, _, err := mime.ParseMediaType(req.FormValue("mime"))
+	if err != nil || mimeType == "" || !isAllowedMimeType(mimeType) {
+		write(ErrMalformed(msgID, "", now), errors.New("a supported 'mime' is required, got '"+req.FormValue("mime")+"'"))
+		return
+	}
+
+	fdef := &types.FileDef{
+		ObjHeader: types.ObjHeader{
+			Id: store.Store.GetUidString(),
+		},
+		User:     uid.String(),
+		MimeType: mimeType,
+	}
+	fdef.InitTimes()
+
+	du, err := uploader.UploadLocation(fdef, size)
+	if err != nil {
+		store.Files.FinishUpload(fdef, false, 0)
+		write(decodeStoreError(err, msgID, now, nil), err)
+		return
+	}
+
+	// The headers the signature covers: the client has to send them unchanged or the
+	// storage refuses the upload.
+	headers := make(map[string]string, len(du.Headers))
+	for name, values := range du.Headers {
+		if len(values) > 0 {
+			headers[name] = values[0]
+		}
+	}
+
+	write(NoErrParams(msgID, "", now, map[string]any{
+		"url":     du.URL,
+		"method":  du.Method,
+		"headers": headers,
+		// When the address stops being accepted, which is shorter than how long the
+		// reserved record survives: the client may ask for a new one.
+		"expires": now.Add(time.Duration(du.TTL) * time.Second).Format(types.TimeFormatRFC3339),
+	}), nil)
+	logs.Info.Println("media upload: location issued", fdef.Id, fdef.MimeType, size)
+}
+
+// largeFileUploadComplete answers mode=complete: the client is done PUTting. The
+// storage is asked what arrived, so the record keeps the measured size rather than a
+// claim, and the size limit is enforced against the content instead of against the
+// number in the URL.
+func largeFileUploadComplete(
+	write func(*ServerComMessage, error), req *http.Request, uid types.Uid, msgID string, now time.Time, mh media.Handler) {
+
+	uploader, ok := mh.(media.DirectUploader)
+	if !ok {
+		write(ErrOperationNotAllowed(msgID, "", now), errors.New("the media handler does not accept direct uploads"))
+		return
+	}
+
+	fid := req.FormValue("fid")
+	if fid == "" {
+		write(ErrMalformed(msgID, "", now), errors.New("'fid' is required"))
+		return
+	}
+
+	fdef, err := store.Files.Get(fid)
+	if err != nil || fdef == nil {
+		write(ErrNotFound(msgID, "", now), err)
+		return
+	}
+	if fdef.User != uid.String() {
+		// The reservation belongs to whoever asked for it; completing somebody else's
+		// upload would hand them a file record they can attach.
+		write(ErrPermissionDenied(msgID, "", now), errors.New("the file belongs to another user"))
+		return
+	}
+	if fdef.Status != types.UploadStarted {
+		write(ErrOperationNotAllowed(msgID, "", now), errors.New("the upload is not in progress"))
+		return
+	}
+
+	location := fdef.Location
+	url, size, err := uploader.CompleteUpload(fdef)
+	if err != nil {
+		// Nothing arrived, or the storage is unreachable: release the reservation.
+		store.Files.FinishUpload(fdef, false, 0)
+		write(decodeStoreError(err, msgID, now, nil), err)
+		return
+	}
+	if globals.maxFileUploadSize > 0 && size > globals.maxFileUploadSize {
+		mh.Delete([]string{location})
+		store.Files.FinishUpload(fdef, false, 0)
+		write(ErrTooLarge(msgID, "", now), errors.New("the uploaded content is larger than allowed"))
+		return
+	}
+
+	done, err := store.Files.FinishUpload(fdef, true, size)
+	if err != nil {
+		mh.Delete([]string{location})
+		if done != nil {
+			logs.Info.Println("media upload: failed to finalize", done.Id, done.Location, err)
+		}
+		write(decodeStoreError(err, msgID, now, nil), err)
+		return
+	}
+
+	params := map[string]any{"url": url, "size": size}
+	if globals.mediaGcPeriod > 0 {
+		// How long this file is guaranteed to exist without being attached to a message.
+		params["expires"] = now.Add(globals.mediaGcPeriod).Format(types.TimeFormatRFC3339)
+	}
+	write(NoErrParams(msgID, "", now, params), nil)
+	logs.Info.Println("media upload: completed", fdef.Id, location, size)
 }
 
 // LargeFileServe is the gRPC equivalent of largeFileServeHTTP.

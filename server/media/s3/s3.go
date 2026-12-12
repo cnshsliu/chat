@@ -174,7 +174,9 @@ func (ah *awshandler) Init(jsconf string) error {
 			Bucket: aws.String(ah.conf.BucketName),
 			CORSConfiguration: &s3types.CORSConfiguration{
 				CORSRules: []s3types.CORSRule{{
-					AllowedMethods: []string{http.MethodGet, http.MethodHead},
+					// PUT: a browser uploads directly to the storage with the address this
+					// server signs (media.DirectUploader), so the preflight has to allow it.
+					AllowedMethods: []string{http.MethodGet, http.MethodHead, http.MethodPut},
 					AllowedOrigins: origins,
 					AllowedHeaders: []string{"*"},
 				}},
@@ -260,6 +262,77 @@ func (ah *awshandler) Headers(method string, url *url.URL, headers http.Header, 
 			http.StatusPermanentRedirect, nil
 	}
 	return nil, 0, nil
+}
+
+// UploadLocation implements media.DirectUploader: it reserves the file and returns
+// an address the client may PUT the content to. The bytes never reach this server,
+// which is the point (PRD R-M2): no bandwidth here, no size ceiling but the one we
+// sign into the address.
+func (ah *awshandler) UploadLocation(fdef *types.FileDef, size int64) (*media.DirectUpload, error) {
+	if size <= 0 {
+		return nil, errors.New("a direct upload must declare the size it intends to send")
+	}
+
+	key := fdef.Uid().String32()
+	// The location is recorded before the content exists. An upload which is started
+	// and never completed is collected by its location, and deleting an object which
+	// was never written is not an error — leaving it empty would leak the object.
+	fdef.Location = key
+	if err := store.Files.StartUpload(fdef); err != nil {
+		logs.Warn.Println("failed to create file record", fdef.Id, err)
+		return nil, err
+	}
+
+	// The type and the length are part of the signature: the storage rejects an
+	// upload which changes either, which is what stands in for the content sniffing
+	// this server can no longer do.
+	presigned, err := ah.presign.PresignPutObject(context.Background(), &s3.PutObjectInput{
+		Bucket:        aws.String(ah.conf.BucketName),
+		Key:           aws.String(key),
+		ContentType:   aws.String(fdef.MimeType),
+		ContentLength: aws.Int64(size),
+		CacheControl:  aws.String(ah.conf.CacheControl),
+	}, func(opts *s3.PresignOptions) {
+		opts.Expires = time.Second * time.Duration(ah.conf.PresignTTL)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &media.DirectUpload{
+		URL:     presigned.URL,
+		Method:  presigned.Method,
+		Headers: presigned.SignedHeader,
+		TTL:     ah.conf.PresignTTL,
+	}, nil
+}
+
+// CompleteUpload implements media.DirectUploader: it asks the storage what actually
+// arrived, so the record keeps the real size and ETag rather than a claim.
+func (ah *awshandler) CompleteUpload(fdef *types.FileDef) (string, int64, error) {
+	key := fdef.Uid().String32()
+	head, err := ah.svc.HeadObject(context.Background(), &s3.HeadObjectInput{
+		Bucket: aws.String(ah.conf.BucketName),
+		Key:    aws.String(key),
+	})
+	if err != nil {
+		return "", 0, err
+	}
+
+	var size int64
+	if head.ContentLength != nil {
+		size = *head.ContentLength
+	}
+	if head.ETag != nil {
+		fdef.ETag = strings.Trim(*head.ETag, `"`)
+	}
+	fdef.Location = key
+
+	fname := fdef.Id
+	if ext, _ := mime.ExtensionsByType(fdef.MimeType); len(ext) > 0 {
+		fname += ext[0]
+	}
+	return ah.conf.ServeURL + fname, size, nil
 }
 
 // Upload processes request for a file upload. The file is given as io.Reader.
@@ -368,3 +441,6 @@ func (ah *awshandler) getFileRecord(fid types.Uid) (*types.FileDef, error) {
 func init() {
 	store.RegisterMediaHandler(handlerName, &awshandler{})
 }
+
+// The S3 handler can hand the client an address to upload to; see media.DirectUploader.
+var _ media.DirectUploader = (*awshandler)(nil)

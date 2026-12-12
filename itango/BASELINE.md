@@ -212,10 +212,41 @@ Checks: `wsload -check-aux` (9 checks, including channels), `wsload -check-oidc
 development config points `auth_config.oidc` at it; the key
 `itango/test-idp-key.pem` is not tracked).
 
+### Direct media upload (PRD R-M2, design in `itango/MEDIA.md`)
+
+`media.Handler` is unchanged, so a deployment on `fs` proxies uploads exactly as
+before. A handler which can offload the upload implements the new optional
+`media.DirectUploader`:
+
+- `server/media/media.go`: `DirectUpload` and `DirectUploader` — `UploadLocation`
+  reserves a file and returns where to PUT it, `CompleteUpload` reports what the
+  storage holds.
+- `server/media/s3/s3.go`: both implemented with `PresignPutObject`. The content
+  type and the length are signed into the address — measured, not assumed:
+  `X-Amz-SignedHeaders = cache-control;content-length;content-type;host` — which is
+  what lets `max_size` and the type still be enforced when this server never sees a
+  byte, replacing the sniffing the proxying path does at `hdl_files.go:288`.
+- `Location` is recorded at reservation time, before any content exists: the garbage
+  collector deletes by location, so leaving it empty would abandon the object in the
+  bucket forever while the database row was collected.
+- `server/hdl_files.go`: `?mode=direct` and `?mode=complete` on the upload endpoint,
+  refused with 405 when the handler cannot do it. The size limit is checked on the
+  claim and again against the measured length, and an oversized object is deleted.
+  Ownership of the reservation is checked: `mode=complete` must not finalize another
+  user's file.
+- `server/media/s3/s3.go`: the CORS rule written for a new bucket now allows `PUT`
+  too. It used to allow only `GET, HEAD`, so any bucket created by this code would
+  have blocked a browser from uploading directly.
+- Not covered: the gRPC upload path (`LargeFileReceive`), which still proxies. The
+  SDK and the web client do not use the new modes yet — phases 2 and 4 of the design.
+
 ### Tests
 
 - Unit: `recv_offline_test.go` (offline acknowledgement), `topic_test.go`
-  (`TestAckSweep*`), `session_test.go` (routing of `read` notes).
+  (`TestAckSweep*`), `session_test.go` (routing of `read` notes),
+  `hdl_files_direct_test.go` (the two upload modes: refusals, bad requests, the
+  address the client gets, ownership, oversize), `media/s3/s3_test.go` (against a
+  fake S3: the signed headers, the reservation, the measured size, the bucket CORS).
 - Adapter: `TestMessageDeleteDelivered` in `db/postgres/tests` (needs the
   database from `itango.dev.yml`; `tests/test.conf` now points at 55432 and
   the tests read it from the working directory at init, so `-config` does not

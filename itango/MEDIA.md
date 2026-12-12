@@ -1,8 +1,8 @@
 # Media: getting the bytes off the chat server (PRD R-M2, Q4)
 
-Status: **design agreed, not implemented.** Written 2026-12-12 after reading the
-code below; every claim here is cited, so the next reader does not have to
-re-derive it.
+Status: **phase 1 (server) implemented 2026-12-12; phases 2-4 open.** Every claim
+below is cited, and the load-bearing one — that the address signs the type and the
+length — is measured in `server/media/s3/s3_test.go` rather than assumed.
 
 ## Where things stand today
 
@@ -104,10 +104,18 @@ issue an address — and a test can too.
 
 ## Phases
 
-1. **Server** (`chat`): the interface, the s3 implementation, the two `mode`s in
-   `largeFileReceiveHTTP`, tests against an `httptest` fake S3 (presigning is
-   offline; `endpoint` + `force_path_style` + `disable_ssl` already support it —
-   `s3.go:126-133`). Documented in `itango/BASELINE.md`.
+1. **Server** (`chat`) — **done 2026-12-12**. `media.DirectUpload` /
+   `media.DirectUploader`; both methods on the s3 handler; `?mode=direct` and
+   `?mode=complete` in `largeFileReceiveHTTP` (405 when the handler cannot). Two
+   findings came out of writing it:
+   - the signed-header list is `cache-control;content-length;content-type;host`, so
+     the size and the type really are enforced by the storage (`s3_test.go` asserts
+     it — if a future SDK stops signing `content-length`, that test fails rather than
+     the deployment silently losing the limit);
+   - the CORS rule `Init` writes for a new bucket allowed `GET, HEAD` only
+     (`s3.go:174-183`), so **every bucket this code creates would have rejected a
+     browser upload**. It now allows PUT as well, and a test covers it.
+   Not done on purpose: the gRPC upload path keeps proxying.
 2. **SDK** (`tinode-js`): `LargeFileHelper.upload()` asks for a location first and
    falls back to the multipart POST when the server does not offer one, so old
    servers keep working.

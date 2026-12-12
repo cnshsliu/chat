@@ -45,6 +45,38 @@ type Handler interface {
 	GetIdFromUrl(url string) types.Uid
 }
 
+// DirectUpload is a place the client may upload a file to without the content
+// passing through this server.
+type DirectUpload struct {
+	// URL to send the content to.
+	URL string
+	// Method to use with URL, "PUT" in practice.
+	Method string
+	// Headers which must be sent for the address to stay valid. A signature covers
+	// them, so an upload which changes the type or the length is rejected by the
+	// storage rather than by us.
+	Headers http.Header
+	// TTL is the number of seconds the address is accepted for.
+	TTL int
+}
+
+// DirectUploader is implemented by handlers which can take an upload without
+// receiving its content. Handlers which cannot — the file system one, say — do not
+// implement it, and the server keeps proxying the bytes as it always did.
+type DirectUploader interface {
+	// UploadLocation reserves the file (the caller has created fdef and is expected
+	// to have left Location and Size empty) and returns where to put the content.
+	// size is what the client intends to send: it is the cap the address enforces,
+	// not a measurement.
+	UploadLocation(fdef *types.FileDef, size int64) (*DirectUpload, error)
+
+	// CompleteUpload checks that the content arrived at the reserved location, fills
+	// in fdef.Location, Size and ETag, and returns the URL the file will be served
+	// from. Called after the client is done, so the size stored is what the storage
+	// holds rather than what was claimed.
+	CompleteUpload(fdef *types.FileDef) (string, int64, error)
+}
+
 type AllowedOrigin struct {
 	Origin      string
 	URL         url.URL
