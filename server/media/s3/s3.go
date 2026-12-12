@@ -49,6 +49,9 @@ type awsconfig struct {
 	ServeURL        string   `json:"serve_url"`
 	PresignTTL      int      `json:"presign_ttl"`
 	CacheControl    string   `json:"cache_control"`
+	// AttachmentDays expires objects in a bucket this server created: attachments are a
+	// relay, not an archive (PRD Q4). Zero leaves the bucket's own rules alone.
+	AttachmentDays int `json:"attachment_days"`
 }
 
 type awshandler struct {
@@ -182,6 +185,25 @@ func (ah *awshandler) Init(jsconf string) error {
 				}},
 			},
 		})
+		if err == nil && ah.conf.AttachmentDays > 0 {
+			// Attachments are a relay, not an archive (PRD Q4: 30-90 days). Only a bucket
+			// created here is touched: an existing bucket may hold objects which outlive
+			// this config, and expiring those is the operator's decision.
+			_, err = ah.svc.PutBucketLifecycleConfiguration(context.Background(), &s3.PutBucketLifecycleConfigurationInput{
+				Bucket: aws.String(ah.conf.BucketName),
+				LifecycleConfiguration: &s3types.BucketLifecycleConfiguration{
+					Rules: []s3types.LifecycleRule{{
+						ID:     aws.String("itango-expire-attachments"),
+						Status: s3types.ExpirationStatusEnabled,
+						// An empty prefix: the rule covers the whole bucket.
+						Filter: &s3types.LifecycleRuleFilter{Prefix: aws.String("")},
+						Expiration: &s3types.LifecycleExpiration{
+							Days: aws.Int32(int32(ah.conf.AttachmentDays)),
+						},
+					}},
+				},
+			})
+		}
 	}
 	return err
 }

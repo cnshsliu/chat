@@ -275,6 +275,62 @@ func TestCompleteUploadWithoutContent(t *testing.T) {
 	}
 }
 
+// A bucket created by this code is a relay for attachments, so it gets an expiry; a
+// bucket which already existed is left alone — expiring objects somebody else put there
+// is not this server's call.
+func TestNewBucketLifecycleExpiresAttachments(t *testing.T) {
+	for _, tc := range []struct {
+		bucketExists bool
+		wantDays     string
+	}{
+		{false, "30"},
+		{true, ""},
+	} {
+		var lifecycle string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.Contains(r.URL.RawQuery, "lifecycle"):
+				body, _ := io.ReadAll(r.Body)
+				lifecycle = string(body)
+				w.WriteHeader(http.StatusOK)
+			case strings.Contains(r.URL.RawQuery, "cors"):
+				io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodHead && r.URL.Path == "/"+testBucket:
+				if tc.bucketExists {
+					w.WriteHeader(http.StatusOK)
+				} else {
+					w.WriteHeader(http.StatusNotFound)
+				}
+			default:
+				io.Copy(io.Discard, r.Body)
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer srv.Close()
+
+		raw, _ := json.Marshal(map[string]any{
+			"access_key_id": testKeyID, "secret_access_key": testSecret, "region": testRegion,
+			"bucket": testBucket, "endpoint": strings.TrimPrefix(srv.URL, "http://"),
+			"disable_ssl": true, "force_path_style": true, "attachment_days": 30,
+		})
+		ah := &awshandler{}
+		if err := ah.Init(string(raw)); err != nil {
+			t.Fatalf("Init (bucket exists: %v): %v", tc.bucketExists, err)
+		}
+
+		if tc.wantDays == "" {
+			if lifecycle != "" {
+				t.Errorf("a bucket which already existed was given an expiry rule: %s", lifecycle)
+			}
+			continue
+		}
+		if !strings.Contains(lifecycle, "<Days>"+tc.wantDays+"</Days>") {
+			t.Errorf("the new bucket has no %s-day expiry: %s", tc.wantDays, lifecycle)
+		}
+	}
+}
+
 // A browser uploads from another origin, and a bucket created by Init has to allow the
 // method it uses.
 func TestNewBucketCORSAllowsTheUploadMethod(t *testing.T) {
