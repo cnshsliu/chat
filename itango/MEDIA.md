@@ -1,0 +1,129 @@
+# Media: getting the bytes off the chat server (PRD R-M2, Q4)
+
+Status: **design agreed, not implemented.** Written 2026-12-12 after reading the
+code below; every claim here is cited, so the next reader does not have to
+re-derive it.
+
+## Where things stand today
+
+| Step | Today | Evidence |
+|---|---|---|
+| Config selects the backend | `media.use_handler` — `"fs"` in dev and CI; the `s3` block is present but filled with placeholders | `itango/tinode.dev.conf:114-117`, `:138-160` |
+| **Download** bypasses the server | the s3 handler presigns GET/HEAD and answers **308 Permanent Redirect** to the presigned URL | `server/media/s3/s3.go:218-260` |
+| **Upload** does **not** | `Headers()` returns early for `POST`/`PUT` — nothing is ever offloaded on the way up | `server/media/s3/s3.go:191` |
+| The server reads every uploaded byte | `largeFileReceiveHTTP` sniffs the first 512 bytes, then `mh.Upload(fdef, file)` streams the body | `server/hdl_files.go:288-329` |
+| The handler interface cannot express "upload elsewhere" | `media.Handler` = `Init / Headers / Upload(io.Reader) / Download / Delete / GetIdFromUrl` | `server/media/media.go:26-46` |
+| Object key and served URL | key = `fdef.Uid().String32()`; the client is told `ServeURL + id + ext` | `server/media/s3/s3.go:269,297-301` |
+| Row lifecycle | `store.Files.StartUpload(fdef)` → upload → `store.Files.FinishUpload(fdef, true, size)`; abandoned rows are removed by GC (`mediaGcPeriod`, and the reply carries `expires`) | `server/media/s3/s3.go:273`, `server/hdl_files.go:326-347` |
+| Size cap | `max_size: 8388608` (8 MB) enforced with `http.MaxBytesReader` | `itango/tinode.dev.conf:116`, `server/hdl_files.go:215-217` |
+| MIME is validated | sniffed type wins; the client's claim is only used if it starts with an entry of `allowedMimeTypes` | `server/hdl_files.go:290-301,303-310` |
+| The client sends images only | the picker is `accept="image/*"`; there is no video or file path | `web/src/components/ChatView.tsx:441` |
+| SDK support for the entities exists | `Drafty.insertVideo` (VD), `Drafty.appendAudio` (AU, used by voice), `Drafty.attachFile` (EX) | `tinode-js/src/drafty.js:872,1172,1203` |
+| Rendering is a hand-picked switch | the bubble tries `imageUrl` (IM) → `audioUrl` (AU) → plain text; nothing renders VD or EX | `web/src/components/ChatView.tsx:315-344`, `web/src/lib/session.ts:445-463` |
+
+**Consequence for ordering:** sending a phone video over the current path is
+useless (8 MB cap, and every byte crosses the server), so R-M1 (video + generic
+files) is done *after* the upload path moves, not before. Client-side compression
+is a separate, later question.
+
+## Target design (Q4 steps ③④ only)
+
+Q4 also asks for ① WebRTC P2P and ② client-side AES-GCM. Neither is in this
+document's scope: ② collides with D2 (no E2EE in v1) and ① is its own feature.
+Doing ③④ first is what removes the bandwidth cost and the size cap; encryption
+and P2P can be added on top without touching the transport again.
+
+### 1. A capability, not an interface change
+
+`media.Handler` keeps its shape (the fs handler cannot do this and must keep
+working). Add an optional interface in `server/media/media.go`:
+
+```go
+// DirectUpload is a place the client may upload to without the bytes passing
+// through the server.
+type DirectUpload struct {
+    URL     string      // PUT here
+    Method  string      // "PUT"
+    Headers http.Header // must be sent for the address to stay valid
+    TTL     int         // seconds the address is accepted
+}
+
+// DirectUploader is implemented by handlers that can take an upload remotely.
+type DirectUploader interface {
+    // UploadLocation reserves the object (StartUpload) and returns where to put it.
+    UploadLocation(fdef *types.FileDef, size int64) (*DirectUpload, error)
+    // CompleteUpload checks the object arrived, fills in Location/ETag, and
+    // returns the URL the file will be served from.
+    CompleteUpload(fdef *types.FileDef) (url string, size int64, err error)
+}
+```
+
+`largeFileReceiveHTTP` asserts the type once and rejects `mode=direct` with
+`ErrOperationNotAllowed` when the handler does not implement it — so a
+deployment on `fs` behaves exactly as today.
+
+### 2. Two requests instead of one body
+
+```
+POST /v0/file/u/?id=1&mode=direct&mime=image/jpeg&size=432156   (no file)
+  → auth as today → MIME checked against allowedMimeTypes → size ≤ max_size
+  → fdef built as today, StartUpload, PresignPutObject
+  → {ctrl 201, params:{url, method:"PUT", location:"/v0/file/s/<id>.jpg", expires}}
+
+PUT <url>            ← client sends the bytes straight to storage
+  Content-Type: image/jpeg        (pinned by the signature)
+  Content-Length: 432156          (pinned by the signature)
+
+POST /v0/file/u/?id=2&mode=complete&fid=<id>
+  → HeadObject → real size + ETag → FinishUpload(true, size)
+  → {ctrl 201, params:{url: location}}
+```
+
+The presigned PUT **pins Content-Type and Content-Length**, so storage enforces
+the size the server approved: without it, `max_size` would be unenforced the
+moment the server stops seeing the body. SigV4 presigning is computed locally
+from the static credentials in the config, so the server never contacts S3 to
+issue an address — and a test can too.
+
+### 3. What direct upload loses, and the mitigation
+
+- **No content sniffing.** Today the server reads 512 bytes and prefers the
+  sniffed type (`hdl_files.go:288-301`). With direct upload it only sees the
+  client's claim. Mitigation, in order of strength:
+  1. keep the `allowedMimeTypes` check on the declared type;
+  2. presign the PUT with that Content-Type so it cannot be changed afterwards;
+  3. the presigned GET already sets `ResponseContentType` from `fdef.MimeType`
+     (`s3.go:226-231`), so a browser is never handed a type the server did not
+     approve;
+  4. `?asatt=1` still forces `Content-Disposition: attachment` (`s3.go:221-225`).
+- **Abandoned uploads.** A reserved row whose PUT never happened is garbage until
+  GC. The GC already exists for exactly this case (`mediaGcPeriod`), so no new
+  machinery is needed; the `expires` in the reply tells the client how long it has.
+- **Quota.** `size` at request time is a claim. The real number is only known at
+  `CompleteUpload` (HeadObject), which is where it is stored.
+
+## Phases
+
+1. **Server** (`chat`): the interface, the s3 implementation, the two `mode`s in
+   `largeFileReceiveHTTP`, tests against an `httptest` fake S3 (presigning is
+   offline; `endpoint` + `force_path_style` + `disable_ssl` already support it —
+   `s3.go:126-133`). Documented in `itango/BASELINE.md`.
+2. **SDK** (`tinode-js`): `LargeFileHelper.upload()` asks for a location first and
+   falls back to the multipart POST when the server does not offer one, so old
+   servers keep working.
+3. **Config + deploy** (`chat/itango/prod`): an s3 block with real values
+   (`make-config.py`), R2 for the overseas node and OSS/COS for the mainland one
+   (Q4: 存储选型必须分区域), bucket lifecycle rules for the "temporary relay"
+   behaviour, and CORS on the bucket for PUT from the web origin.
+4. **Client** (`web`): raise the picker beyond images, add `videoUrl`/`fileRef`
+   helpers, render VD (`<video controls>`) and EX (a download chip), add
+   `Drafty.appendVideo` to the SDK, then R-M1 becomes real.
+
+## Open questions
+
+- Bucket vendor and region split are deployment choices, not code choices; the
+  code only needs an S3-compatible endpoint. Nothing blocks phase 1.
+- Whether a file that is never referenced by a message should be GC'd sooner than
+  the current `mediaGcPeriod` (a direct upload makes abandonment cheaper).
+- Q4 ② (client encryption) needs to be reconciled with D2 (no E2EE in v1) before
+  anyone starts it: the PRD's own step ⑤ puts the key in the message.
