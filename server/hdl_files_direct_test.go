@@ -168,6 +168,11 @@ func TestDirectUploadLocationResponse(t *testing.T) {
 	if expires, _ := params["expires"].(string); expires == "" {
 		t.Error("the client is not told when the address stops working")
 	}
+	// Without the reservation's ID the client cannot complete the upload: the ID is
+	// generated here, it is not the message ID the client sent.
+	if fid, _ := params["fid"].(string); fid == "" {
+		t.Error("the reply does not carry the file ID mode=complete needs")
+	}
 	// The declared type is what the download will be served as, so it has to survive
 	// through the record.
 	if h.reserved == nil || h.reserved.MimeType != "image/jpeg" || h.claim != 4321 {

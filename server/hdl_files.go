@@ -438,6 +438,9 @@ func largeFileUploadLocation(
 		"url":     du.URL,
 		"method":  du.Method,
 		"headers": headers,
+		// The reservation this address belongs to: mode=complete is asked to finalize
+		// it, and the client cannot guess an ID the server generated.
+		"fid": fdef.Id,
 		// When the address stops being accepted, which is shorter than how long the
 		// reserved record survives: the client may ask for a new one.
 		"expires": now.Add(time.Duration(du.TTL) * time.Second).Format(types.TimeFormatRFC3339),

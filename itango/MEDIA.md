@@ -116,9 +116,17 @@ issue an address — and a test can too.
      (`s3.go:174-183`), so **every bucket this code creates would have rejected a
      browser upload**. It now allows PUT as well, and a test covers it.
    Not done on purpose: the gRPC upload path keeps proxying.
-2. **SDK** (`tinode-js`): `LargeFileHelper.upload()` asks for a location first and
-   falls back to the multipart POST when the server does not offer one, so old
-   servers keep working.
+2. **SDK** (`tinode-js`) — **done 2026-12-12**. `LargeFileHelper.uploadWithBaseUrl`
+   asks for an address, PUTs the content to it, then finalizes. It falls back to the
+   multipart POST only while the address is being obtained (an old server answers 400
+   to a body-less POST, a server on `fs` answers 405, a blob without a size cannot be
+   declared) — **once the content has been sent there is no retry**, or the file would
+   be stored twice. Progress comes from the PUT, which is the request that moves the
+   bytes. `Content-Length` is deliberately not set by hand: a browser takes it from the
+   body, and that is the length the address was signed for.
+   `src/large-file.test.js`: 10 checks over a fake transport, including the two
+   properties above (verified by mutation: making the fallback unconditional breaks
+   exactly those tests).
 3. **Config + deploy** (`chat/itango/prod`): an s3 block with real values
    (`make-config.py`), R2 for the overseas node and OSS/COS for the mainland one
    (Q4: 存储选型必须分区域), bucket lifecycle rules for the "temporary relay"

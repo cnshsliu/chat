@@ -237,8 +237,9 @@ before. A handler which can offload the upload implements the new optional
 - `server/media/s3/s3.go`: the CORS rule written for a new bucket now allows `PUT`
   too. It used to allow only `GET, HEAD`, so any bucket created by this code would
   have blocked a browser from uploading directly.
-- Not covered: the gRPC upload path (`LargeFileReceive`), which still proxies. The
-  SDK and the web client do not use the new modes yet — phases 2 and 4 of the design.
+- Not covered: the gRPC upload path (`LargeFileReceive`), which still proxies.
+- The reply to `mode=direct` carries `fid`: the file ID is generated here, so without
+  it a client could never call `mode=complete`. Found while writing phase 2.
 
 ### Tests
 
