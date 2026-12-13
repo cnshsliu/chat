@@ -1,0 +1,22 @@
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+	servers {
+		protocols h1 h2
+	}
+}
+https://itango.local:8443, https://{$LAN_IP}:8443 {
+	bind {$LAN_IP}
+	tls internal
+	@outside not remote_ip {$LAN_NET}
+	route {
+		respond @outside 403
+		reverse_proxy /v0/channels 127.0.0.1:16080
+		reverse_proxy /v0/file/* 127.0.0.1:16080
+		reverse_proxy /v1/ai/* 127.0.0.1:18089
+		header Cache-Control "no-cache"
+		root * "{$LAN_HOME}/current"
+		file_server
+	}
+}
