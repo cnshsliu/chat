@@ -19,4 +19,5 @@ if [ ! -x "$BIN" ] || [ -n "$(find "$REPO/server" "$REPO/go.mod" -newer "$BIN" \
 fi
 
 cd "$REPO/server"
-exec "$BIN" -config=../itango/tinode.dev.conf -static_data=../itango/static
+exec "$BIN" -config=../itango/tinode.dev.conf -static_data=../itango/static \
+  -listen=127.0.0.1:6060 -grpc_listen=127.0.0.1:16060
